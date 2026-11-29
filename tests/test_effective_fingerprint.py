@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.maintenance_angle import monitor_policy
+from src.maintenance_angle.inputs import resolve_inputs
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,6 +87,56 @@ class EffectiveFingerprintTests(unittest.TestCase):
             with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
                 with self.assertRaises(monitor_policy.FingerprintError):
                     monitor_policy.effective_input_fingerprint(root, VERSION)
+
+    def test_scheduler_only_history_changes_do_not_trigger_a_retry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_tree(root)
+            (root / "scripts/angle-monitor.py").write_text("# monitor selector\n")
+            (root / "src/maintenance_angle/monitor_policy.py").write_text("# scheduler policy\n")
+            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "Synthetic Test"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "synthetic@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial selected build inputs"], check=True)
+            prior_revision = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+            pins = {"chromium_revision": "b8c2be851f62f6a394ec57955d7f31335d7cb6d4",
+                    "angle_revision": "1f6526a566c27c7c33aa73a78517450a4a2a1714"}
+            previous = resolve_inputs(root / "catalog", VERSION, pins["chromium_revision"],
+                                      pins["angle_revision"], prior_revision)
+            previous.update(pins)
+
+            monitor_code = root / "scripts/angle-monitor.py"
+            monitor_code.write_text("# monitor selector changed\n")
+            policy_code = root / "src/maintenance_angle/monitor_policy.py"
+            policy_code.write_text("# scheduler policy changed\n")
+            workflow = root / ".github/workflows/watch-chrome-stable.yml"
+            workflow.write_text(workflow.read_text().replace("fetch-depth: 0", "fetch-depth: 1")
+                                .replace("'17 */6 * * *'", "'18 */6 * * *'"))
+            (root / "README.md").write_text("documentation changed\n")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "scheduler-only changes"], check=True)
+            self.assertTrue(monitor_policy.effective_inputs_unchanged_since(
+                root, VERSION, prior_revision, previous))
+
+            other_recipe = root / "catalog/recipes/macos-x64-metal-v1.json"
+            other_recipe_data = json.loads(other_recipe.read_text())
+            other_recipe_data["gn_args"]["symbol_level"] = 1
+            other_recipe.write_text(json.dumps(other_recipe_data, sort_keys=True) + "\n")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "unselected recipe changed"], check=True)
+            self.assertTrue(monitor_policy.effective_inputs_unchanged_since(
+                root, VERSION, prior_revision, previous))
+
+            recipe_path = root / "catalog/recipes/macos-x64-metal-158-v1.json"
+            recipe_data = json.loads(recipe_path.read_text())
+            recipe_data["gn_args"]["symbol_level"] = 1
+            recipe_path.write_text(json.dumps(recipe_data, sort_keys=True) + "\n")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "selected recipe changed"], check=True)
+            self.assertFalse(monitor_policy.effective_inputs_unchanged_since(
+                root, VERSION, prior_revision, previous))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 ## Current monitor behavior
 
-The historical records below predate the success-watermark and effective-fingerprint state. The fingerprint-free `.37` failure is now eligible only through the narrow migration rule in [automation operations](automation-operations.md), which checks the retained run, failure stage, exact source pins, old patch/recipe/build metadata, current repaired pair, PR validation evidence, and absence of formal success. Other failures without a fingerprint remain `ACTION_REQUIRED`. Scheduled monitoring checks eligible saved failures before its normal 100%-rollout selector. The explicit retry and expired-artifact re-acquire operations remain separate.
+The records below document the historical `.37` failure and subsequent repair. The scheduled monitor does not backfill it: `.37` is below the `.89` formal success watermark, and its fingerprint-free failure stays held for owner review. Scheduled automatic retry applies only to the newest eligible fully rolled out version when its selected build-input fingerprint changed. The explicit retry and expired-artifact re-acquire operations remain separate.
 
 ## State retrieval prerequisite found before the redirect fix
 
