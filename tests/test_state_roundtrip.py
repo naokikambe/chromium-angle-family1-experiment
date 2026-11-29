@@ -91,7 +91,9 @@ class StateArtifactRoundTripTests(unittest.TestCase):
             state = {"schema": "angle-stable-monitor-state-v1", "baseline": monitor.BASELINE,
                      "last_detected_version": INTERRUPTED_VERSION, "records": [
                          {"run_id": "20", "chrome_version": INTERRUPTED_VERSION,
-                          "status": "STABLE_RELEASE_DETECTED", "effective_fingerprint": "f" * 64}]}
+                          "status": "STABLE_RELEASE_DETECTED", "effective_fingerprint": "f" * 64,
+                          "workflow_revision": "822ba9e04afa33b68daed4792376e014231f2a3e",
+                          "chromium_revision": "a" * 40, "angle_revision": "b" * 40}]}
             state_path = root / "stable-monitor-state.json"
             state_path.write_text(json.dumps(state))
             archive = io.BytesIO()

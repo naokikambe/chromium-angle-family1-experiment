@@ -13,9 +13,11 @@ from src.maintenance_angle.local import LocalError, fetch_artifact, find_index_r
 from src.maintenance_angle.artifact import sha256
 from src.maintenance_angle.github_artifacts import GitHubActionsArtifacts
 from src.maintenance_angle.monitor_policy import confirm_final_state, normalize_state, update_outcome
+from src.maintenance_angle.inputs import resolve_inputs
 from tests.test_artifact_handling import make_artifact
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/angle-monitor.py"
+ROOT = SCRIPT.parents[1]
 SPEC = importlib.util.spec_from_file_location("angle_monitor", SCRIPT)
 monitor = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(monitor)
@@ -68,6 +70,106 @@ class MonitorStateTests(unittest.TestCase):
                     "operation": "monitor", "last_processed_version": "", "reason": ""}
         defaults.update(values)
         return type("Args", (), defaults)()
+
+    def _state(self, last_successful: str, *, failures: dict | None = None) -> dict:
+        success = {"chrome_version": last_successful, "status": "CI_BUILD_SUCCEEDED",
+                   "run_id": "prior-success", "artifact_id": 50}
+        state = {"schema": "angle-stable-monitor-state-v2", "baseline": monitor.BASELINE,
+            "monitor_start_version": monitor.BASELINE, "last_detected_version": last_successful,
+            "last_successful_version": last_successful,
+            "success_index": {last_successful: success}, "candidate_outcomes": {},
+            "records": [success]}
+        for version, outcome in (failures or {}).items():
+            state["candidate_outcomes"][version] = copy.deepcopy(outcome)
+            state["records"].append({"chrome_version": version, **copy.deepcopy(outcome)})
+        return state
+
+    def _release_fixture(self, *releases) -> Path:
+        fixture = self.root / "releases.json"
+        fixture.write_text(json.dumps({"releases": [
+            {"version": version, "fraction": fraction,
+             "serving": {"startTime": "2026-11-01T00:00:00Z"}}
+            for version, fraction in releases
+        ]}))
+        return fixture
+
+    def test_latest_eligible_unattempted_stable_is_selected(self):
+        FakeClient.state = self._state("158.0.1000.2")
+        fixture = self._release_fixture(("158.0.1000.1", 1.0), ("158.0.1000.3", 1.0),
+                                        ("158.0.1000.4", 0.495))
+        args = self.args(run_id="600", fixture=fixture)
+        with patch.object(monitor, "effective_input_fingerprint", return_value="a" * 64):
+            monitor.begin(args)
+        candidate = json.loads(args.output.read_text())
+        self.assertEqual(candidate["status"], "BUILD_CANDIDATE")
+        self.assertEqual(candidate["chrome_version"], "158.0.1000.3")
+
+    def test_successful_latest_version_suppresses_older_failed_unproduced_artifact(self):
+        older = "158.0.1000.1"
+        latest = "158.0.1000.2"
+        failed = {"status": "CI_BUILD_FAILED", "run_id": "older-failure",
+                  "effective_fingerprint": "a" * 64, "attempted_fingerprints": ["a" * 64]}
+        FakeClient.state = self._state(latest, failures={older: failed})
+        fixture = self._release_fixture((older, 1.0), (latest, 1.0))
+        args = self.args(run_id="601", fixture=fixture)
+        monitor.begin(args)
+        self.assertEqual(json.loads(args.output.read_text())["status"],
+                         "NO_NEW_FULLY_ROLLED_OUT_STABLE")
+
+    def test_fingerprintless_legacy_failure_is_held_for_review(self):
+        version = "158.0.1000.3"
+        failed = {"status": "CI_BUILD_FAILED", "run_id": "old-run",
+                  "effective_fingerprint": None, "attempted_fingerprints": []}
+        FakeClient.state = self._state("158.0.1000.2", failures={version: failed})
+        args = self.args(run_id="602", fixture=self._release_fixture((version, 1.0)))
+        with patch.object(monitor, "effective_input_fingerprint", return_value="b" * 64):
+            monitor.begin(args)
+        candidate = json.loads(args.output.read_text())
+        self.assertEqual(candidate["status"], "ACTION_REQUIRED")
+        self.assertEqual(candidate["reason"], "prior-failure-inputs-unknown")
+
+    def test_old_fingerprint_without_comparable_input_metadata_is_held(self):
+        version = "158.0.1000.3"
+        failed = {"status": "CI_BUILD_FAILED", "run_id": "old-run",
+                  "effective_fingerprint": "a" * 64, "attempted_fingerprints": ["a" * 64]}
+        FakeClient.state = self._state("158.0.1000.2", failures={version: failed})
+        args = self.args(run_id="602a", fixture=self._release_fixture((version, 1.0)))
+        with patch.object(monitor, "effective_input_fingerprint", return_value="b" * 64), \
+                patch.object(monitor, "effective_inputs_unchanged_since", return_value=None):
+            monitor.begin(args)
+        candidate = json.loads(args.output.read_text())
+        self.assertEqual(candidate["status"], "ACTION_REQUIRED")
+        self.assertEqual(candidate["reason"], "prior-effective-inputs-not-comparable")
+
+    def test_newer_eligible_version_takes_precedence_over_older_failed_version(self):
+        older, newer = "158.0.1000.3", "158.0.1000.4"
+        failed = {"status": "CI_BUILD_FAILED", "run_id": "older-run",
+                  "effective_fingerprint": "a" * 64, "attempted_fingerprints": ["a" * 64]}
+        FakeClient.state = self._state("158.0.1000.2", failures={older: failed})
+        fixture = self._release_fixture((older, 1.0), (newer, 1.0))
+        args = self.args(run_id="603", fixture=fixture)
+        with patch.object(monitor, "effective_input_fingerprint", return_value="c" * 64):
+            monitor.begin(args)
+        self.assertEqual(json.loads(args.output.read_text())["chrome_version"], newer)
+
+    def test_held_newest_failure_does_not_starve_lower_untried_candidate(self):
+        held, fallback = "158.0.1000.4", "158.0.1000.3"
+        failed = {"status": "CI_BUILD_FAILED", "run_id": "held-run",
+                  "effective_fingerprint": "a" * 64, "attempted_fingerprints": ["a" * 64]}
+        FakeClient.state = self._state("158.0.1000.2", failures={held: failed})
+        fixture = self._release_fixture((fallback, 1.0), (held, 1.0))
+        args = self.args(run_id="604", fixture=fixture)
+
+        def fingerprint(_root, version):
+            return "a" * 64 if version == held else "b" * 64
+
+        with patch.object(monitor, "effective_input_fingerprint", side_effect=fingerprint):
+            monitor.begin(args)
+        candidate = json.loads(args.output.read_text())
+        self.assertEqual(candidate["status"], "BUILD_CANDIDATE")
+        self.assertEqual(candidate["chrome_version"], fallback)
+        self.assertEqual(json.loads(args.state.read_text())["candidate_outcomes"][held]
+                         ["auto_retry_suppression_reason"], "same-effective-inputs-already-failed")
 
     def test_new_candidate_persists_detection_and_exact_version(self):
         fixture = self.root / "releases.json"
@@ -126,7 +228,8 @@ class MonitorStateTests(unittest.TestCase):
         fixture.write_text(json.dumps({"releases": [{"version": version, "fraction": 1.0,
                                                        "serving": {"startTime": "now"}}]}))
         changed = self.args(run_id="22", fixture=fixture)
-        with patch.object(monitor, "effective_input_fingerprint", return_value="b" * 64):
+        with patch.object(monitor, "effective_input_fingerprint", return_value="b" * 64), \
+                patch.object(monitor, "effective_inputs_unchanged_since", return_value=False):
             monitor.begin(changed)
         self.assertEqual(json.loads(changed.output.read_text())["status"], "BUILD_CANDIDATE")
 
@@ -271,6 +374,13 @@ class MonitorStateTests(unittest.TestCase):
 
     def test_failed_attempt_requires_explicit_retry_and_can_reach_local_match_and_fetch(self):
         version = "157.0.300.2"
+        latest_success = "157.0.301.1"
+        prior_success = {"chrome_version": latest_success, "platform": "macOS",
+                         "architecture": "x86_64", "status": "CI_BUILD_SUCCEEDED",
+                         "run_id": "19", "artifact_id": 76,
+                         "artifact_name": f"angle-macos-x86_64-chrome-{latest_success}-run-19",
+                         "build_key": "e" * 64, "chromium_revision": "f" * 40,
+                         "angle_revision": "e" * 40}
         failure = {"chrome_version": version, "platform": "macOS", "architecture": "x86_64",
                    "status": "CI_BUILD_FAILED", "run_id": "20", "reason": "source-fetch",
                    "failure_stage": "source-fetch", "chromium_revision": "a" * 40,
@@ -279,7 +389,7 @@ class MonitorStateTests(unittest.TestCase):
                    "recipe_sha256": "d" * 64, "selection_mode": "new-revision-candidate",
                    "workflow_revision": "1" * 40}
         FakeClient.state = {"schema": "angle-stable-monitor-state-v1", "baseline": monitor.BASELINE,
-                            "last_detected_version": version, "records": [failure]}
+                            "last_detected_version": latest_success, "records": [prior_success, failure]}
         release_fixture = self.root / "releases.json"
         release_fixture.write_text(json.dumps({"releases": [{"version": version, "fraction": 1.0,
                                                                "serving": {"startTime": "now"}}]}))
@@ -287,11 +397,10 @@ class MonitorStateTests(unittest.TestCase):
         normal = self.args(run_id="20", fixture=release_fixture)
         monitor.begin(normal)
         blocked = json.loads(normal.output.read_text())
-        self.assertEqual(blocked["status"], "ACTION_REQUIRED")
-        self.assertEqual(blocked["reason"], "legacy-failure-fingerprint-unavailable")
+        self.assertEqual(blocked["status"], "NO_NEW_FULLY_ROLLED_OUT_STABLE")
         migrated = json.loads(normal.state.read_text())
-        self.assertTrue(migrated["records"][0]["auto_retry_suppressed"])
-        self.assertIsNone(migrated["last_successful_version"])
+        self.assertTrue(migrated["records"][-1]["auto_retry_suppressed"])
+        self.assertEqual(migrated["last_successful_version"], latest_success)
 
         retry = self.args(run_id="21", operation="retry_failed_version", retry_failed_version=version)
         monitor.begin(retry)
@@ -304,7 +413,7 @@ class MonitorStateTests(unittest.TestCase):
         self.assertEqual(candidate["expected_source_pins"], {"chromium_revision": "a" * 40,
                                                               "angle_revision": "b" * 40})
         self.assertEqual(candidate["retry_previous_inputs"]["selection_mode"], "new-revision-candidate")
-        self.assertEqual(state["last_detected_version"], version)
+        self.assertEqual(state["last_detected_version"], latest_success)
 
         duplicate = self.args(run_id="21", operation="retry_failed_version", retry_failed_version=version)
         FakeClient.state = state
@@ -362,13 +471,14 @@ class MonitorStateTests(unittest.TestCase):
         monitor.finish(finish_args)
         indexed_state = json.loads(retry.state.read_text())
         self.assertEqual(indexed_state["records"][-1]["status"], "CI_BUILD_SUCCEEDED_PENDING_STATE")
-        self.assertIsNone(indexed_state["last_successful_version"])
+        self.assertEqual(indexed_state["last_successful_version"], latest_success)
         indexed_state = confirm_final_state(indexed_state)
         self.assertEqual(indexed_state["records"][-1]["status"], "CI_BUILD_SUCCEEDED")
         self.assertEqual(indexed_state["records"][-1]["retry_of_run_id"], "20")
         self.assertEqual(indexed_state["records"][-1]["patchset_id"], "metal-family1-v2")
         self.assertEqual(indexed_state["records"][-1]["selection_mode"], "new-revision-candidate")
-        self.assertEqual(indexed_state["last_detected_version"], version)
+        self.assertEqual(indexed_state["last_detected_version"], latest_success)
+        self.assertEqual(indexed_state["last_successful_version"], latest_success)
 
         FakeClient.state = indexed_state
         FakeClient.artifact_list = [{"id": 77, "name": artifact_name, "expired": False,
@@ -395,7 +505,8 @@ class MonitorStateTests(unittest.TestCase):
                                                                "serving": {"startTime": "now"}}]}))
 
         changed = self.args(run_id="21", fixture=release_fixture)
-        with patch.object(monitor, "effective_input_fingerprint", return_value="d" * 64):
+        with patch.object(monitor, "effective_input_fingerprint", return_value="d" * 64), \
+                patch.object(monitor, "effective_inputs_unchanged_since", return_value=False):
             monitor.begin(changed)
         candidate = json.loads(changed.output.read_text())
         self.assertEqual(candidate["status"], "BUILD_CANDIDATE")
@@ -455,7 +566,8 @@ class MonitorStateTests(unittest.TestCase):
             {"version": "159.0.1000.2", "fraction": 1.0, "serving": {"startTime": "new"}},
         ]}))
         args = self.args(run_id="21", fixture=fixture)
-        with patch.object(monitor, "effective_input_fingerprint", return_value="b" * 64):
+        with patch.object(monitor, "effective_input_fingerprint", return_value="b" * 64), \
+                patch.object(monitor, "effective_inputs_unchanged_since", return_value=False):
             monitor.begin(args)
         candidate = json.loads(args.output.read_text())
         self.assertEqual(candidate["status"], "BUILD_CANDIDATE")
@@ -564,6 +676,8 @@ class MonitorStateTests(unittest.TestCase):
         observed = json.loads(first.state.read_text())["records"][-1]
         self.assertEqual(observed["source_resolution_status"], "pin-mismatch")
         self.assertTrue(observed["source_pin_mismatch"])
+        self.assertEqual(observed["source_pin_mismatch_reason"],
+                         "exact-tag-pins-differ-from-persisted-expectation")
         self.assertEqual(observed["observed_chromium_revision"], "f" * 40)
         self.assertNotIn("chromium_revision", observed)
 
@@ -588,7 +702,8 @@ class MonitorStateTests(unittest.TestCase):
         release_fixture.write_text(json.dumps({"releases": [{"version": version, "fraction": 1.0,
                                                                "serving": {"startTime": "now"}}]}))
         automatic = self.args(run_id="22", fixture=release_fixture)
-        with patch.object(monitor, "effective_input_fingerprint", return_value="d" * 64):
+        with patch.object(monitor, "effective_input_fingerprint", return_value="d" * 64), \
+                patch.object(monitor, "effective_inputs_unchanged_since", return_value=False):
             monitor.begin(automatic)
         automatic_candidate = json.loads(automatic.output.read_text())
         self.assertEqual(automatic_candidate["status"], "BUILD_CANDIDATE")

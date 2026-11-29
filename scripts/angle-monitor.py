@@ -14,7 +14,8 @@ sys.path.insert(0, str(ROOT))
 from src.maintenance_angle.github_artifacts import GitHubActionsArtifacts, GitHubError, usable_artifact  # noqa: E402
 from src.maintenance_angle.monitor_policy import (  # noqa: E402
     ACTIVE_STATUSES, FAILED_STATUSES, FingerprintError, STATE_SCHEMA_V2,
-    comparison_baseline, effective_input_fingerprint, normalize_state, update_outcome,
+    comparison_baseline, effective_input_fingerprint, effective_inputs_unchanged_since,
+    normalize_state, update_outcome,
 )
 from src.maintenance_angle.stable import ReleaseError, select_candidate, version_key  # noqa: E402
 from src.maintenance_angle.versionhistory import fetch_releases  # noqa: E402
@@ -85,17 +86,116 @@ def _attempt_block_reason(outcome: dict | None, fingerprint: str) -> str | None:
         return None
     if outcome.get("status") == "IN_PROGRESS":
         return "prior-attempt-may-still-be-active-or-incomplete"
-    if outcome.get("auto_retry_blocked"):
-        return str(outcome.get("auto_retry_block_reason", "prior-failure-inputs-unknown"))
     attempted = outcome.get("attempted_fingerprints", outcome.get("automatic_attempt_fingerprints", []))
     if fingerprint in attempted:
         if (outcome.get("status") in RETRYABLE_FAILURES and
                 outcome.get("effective_fingerprint") == fingerprint):
             return "same-effective-inputs-already-failed"
         return "same-effective-inputs-already-attempted"
+    if outcome.get("status") in RETRYABLE_FAILURES and not outcome.get("effective_fingerprint"):
+        return "prior-failure-inputs-unknown"
+    if outcome.get("auto_retry_blocked") and not outcome.get("effective_fingerprint"):
+        return str(outcome.get("auto_retry_block_reason", "prior-failure-inputs-unknown"))
     if outcome.get("status") in RETRYABLE_FAILURES and outcome.get("effective_fingerprint") == fingerprint:
         return "same-effective-inputs-already-attempted"
     return None
+
+
+def _previous_build_inputs(state: dict, version: str, outcome: dict | None) -> dict:
+    """Recover the failed attempt's exact build-input metadata for legacy comparison."""
+    fields = ("patchset_id", "patch_sha256", "recipe_id", "recipe_sha256", "selection_mode",
+              "workflow_revision", "chromium_revision", "angle_revision")
+    result = {key: outcome[key] for key in fields
+              if isinstance(outcome, dict) and outcome.get(key) is not None}
+    pins = outcome.get("source_pins") if isinstance(outcome, dict) else None
+    if isinstance(pins, dict):
+        for key in ("chromium_revision", "angle_revision"):
+            if key not in result and isinstance(pins.get(key), str):
+                result[key] = pins[key]
+    run_id = str(outcome.get("run_id", "")) if isinstance(outcome, dict) else ""
+    record = next((item for item in reversed(state.get("records", []))
+                   if item.get("chrome_version") == version and
+                   (not run_id or str(item.get("run_id", "")) == run_id) and
+                   item.get("status") in RETRYABLE_FAILURES), None)
+    if record:
+        for key in fields:
+            if key not in result and key in record:
+                result[key] = record[key]
+        for key in ("chromium_revision", "angle_revision"):
+            if key not in result and key in record:
+                result[key] = record[key]
+    return result
+
+
+def _mark_retry_blocked(state: dict, version: str, reason: str) -> None:
+    outcome = state["candidate_outcomes"].setdefault(version, {})
+    outcome.update({"requires_action": True, "auto_retry_suppressed": True,
+                    "auto_retry_suppression_reason": reason})
+    run_id = str(outcome.get("run_id", ""))
+    for record in reversed(state.get("records", [])):
+        if (record.get("chrome_version") == version and record.get("status") in RETRYABLE_FAILURES and
+                (not run_id or str(record.get("run_id", "")) == run_id)):
+            record.update({"requires_action": True, "auto_retry_suppressed": True,
+                           "auto_retry_suppression_reason": reason})
+            break
+
+
+def _select_monitor_candidate(payload: dict, state: dict) -> tuple[dict, str | None]:
+    """Select the newest eligible release, skipping only candidates held by retry policy."""
+    baseline = comparison_baseline(state)
+    excluded: set[str] = set()
+    held: list[tuple[str, str]] = []
+    while True:
+        candidate = select_candidate(payload, baseline, excluded_versions=excluded)
+        if candidate is None:
+            break
+        version = candidate["chrome_version"]
+        prior = state["candidate_outcomes"].get(version)
+        try:
+            fingerprint = effective_input_fingerprint(ROOT, version)
+        except FingerprintError as exc:
+            reason = "effective-input-fingerprint-unavailable"
+            _mark_retry_blocked(state, version, reason)
+            state["candidate_outcomes"][version].update({
+                "status": "FINGERPRINT_UNAVAILABLE", "fingerprint_inspection_error": str(exc)})
+            held.append((version, reason))
+            excluded.add(version)
+            continue
+
+        block_reason = _attempt_block_reason(prior, fingerprint)
+        previous_fingerprint = prior.get("effective_fingerprint") if isinstance(prior, dict) else None
+        if (not block_reason and isinstance(previous_fingerprint, str) and
+                previous_fingerprint != fingerprint and isinstance(prior, dict) and
+                prior.get("status") in RETRYABLE_FAILURES and
+                prior.get("effective_fingerprint_scope") != "selected-build-inputs-v3"):
+            unchanged = effective_inputs_unchanged_since(
+                ROOT, version, prior.get("workflow_revision"),
+                _previous_build_inputs(state, version, prior))
+            if unchanged is True:
+                block_reason = "same-effective-inputs-already-failed"
+            elif unchanged is None:
+                reason = "prior-effective-inputs-not-comparable"
+                _mark_retry_blocked(state, version, reason)
+                held.append((version, reason))
+                excluded.add(version)
+                continue
+
+        if block_reason:
+            _mark_retry_blocked(state, version, block_reason)
+            held.append((version, block_reason))
+            excluded.add(version)
+            continue
+
+        return {**candidate, "status": "BUILD_CANDIDATE",
+                "effective_fingerprint": fingerprint}, fingerprint
+
+    if held:
+        version, reason = held[0]
+        outcome = state["candidate_outcomes"].get(version, {})
+        return ({"status": "ACTION_REQUIRED", "chrome_version": version, "reason": reason,
+                 "prior_run_id": outcome.get("run_id"),
+                 "held_versions": [held_version for held_version, _ in held]}, None)
+    return ({"status": "NO_NEW_FULLY_ROLLED_OUT_STABLE"}, None)
 
 
 def _merge_fingerprints(*values: list[str] | str) -> list[str]:
@@ -138,7 +238,7 @@ def begin(args: argparse.Namespace) -> int:
     state = _initial_state() if loaded_state is None else normalize_state(loaded_state)
     reacquire_version = args.reacquire_version
     retry_version = getattr(args, "retry_failed_version", "")
-    operation = getattr(args, "operation", "")
+    operation = getattr(args, "operation", "monitor")
     if operation == "reacquire_expired_artifact" and not reacquire_version:
         raise ValueError("the expired-artifact operation requires an exact version")
     if operation == "retry_failed_version" and not retry_version:
@@ -258,10 +358,9 @@ def begin(args: argparse.Namespace) -> int:
                       "chromium_revision": old["chromium_revision"], "angle_revision": old["angle_revision"],
                       "reacquire": True, "reacquire_of_run_id": old.get("run_id"),
                       "reacquire_of_artifact_id": old.get("artifact_id")}
-    elif args.fixture:
-        payload = json.loads(args.fixture.read_text(encoding="utf-8"))
-        candidate = select_candidate(payload, comparison_baseline(state))
-        output = candidate or {"status": "NO_NEW_FULLY_ROLLED_OUT_STABLE"}
+    elif operation == "monitor":
+        payload = json.loads(args.fixture.read_text(encoding="utf-8")) if args.fixture else fetch_releases()
+        output, preselected_fingerprint = _select_monitor_candidate(payload, state)
     else:
         payload = fetch_releases()
         candidate = select_candidate(payload, comparison_baseline(state))
@@ -276,7 +375,8 @@ def begin(args: argparse.Namespace) -> int:
             state["last_detected_version"] = version
         prior_outcome = state["candidate_outcomes"].get(version)
         try:
-            fingerprint = effective_input_fingerprint(ROOT, version)
+            fingerprint = (preselected_fingerprint if preselected_fingerprint is not None else
+                           effective_input_fingerprint(ROOT, version))
         except FingerprintError as exc:
             reason = "effective-input-fingerprint-unavailable"
             record = {
@@ -299,16 +399,7 @@ def begin(args: argparse.Namespace) -> int:
         else:
             block_reason = _attempt_block_reason(prior_outcome, fingerprint)
             if block_reason:
-                if isinstance(prior_outcome, dict):
-                    prior_outcome["requires_action"] = True
-                    prior_outcome["auto_retry_suppressed"] = True
-                    prior_outcome["auto_retry_suppression_reason"] = block_reason
-                for old_record in reversed(state["records"]):
-                    if old_record.get("chrome_version") == version and old_record.get("status") in RETRYABLE_FAILURES:
-                        old_record["requires_action"] = True
-                        old_record["auto_retry_suppressed"] = True
-                        old_record["auto_retry_suppression_reason"] = block_reason
-                        break
+                _mark_retry_blocked(state, version, block_reason)
                 output = {"status": "ACTION_REQUIRED", "chrome_version": version,
                           "reason": block_reason,
                           "effective_fingerprint": fingerprint,
@@ -319,13 +410,15 @@ def begin(args: argparse.Namespace) -> int:
                 record = {
                     "chrome_version": version, "platform": "macOS", "architecture": "x86_64",
                     "status": "STABLE_RELEASE_DETECTED", "release": release,
-                    "effective_fingerprint": fingerprint, "attempt_kind": "automatic",
+                    "effective_fingerprint": fingerprint,
                     "attempted_fingerprints": _merge_fingerprints(
                         prior_outcome.get("attempted_fingerprints",
                                           prior_outcome.get("automatic_attempt_fingerprints", []))
                         if isinstance(prior_outcome, dict) else [], fingerprint),
                     "expected_source_pins": expected_pins,
                     "expected_source_pin_run_id": _source_pin_run_for_version(state, version),
+                    "attempt_kind": "automatic",
+                    "effective_fingerprint_scope": "selected-build-inputs-v3",
                     "detected_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                     "run_id": str(args.run_id),
                 }
@@ -348,6 +441,7 @@ def begin(args: argparse.Namespace) -> int:
         else:
             record = _run_record(state, str(args.run_id), version)
             record["effective_fingerprint"] = fingerprint
+            record["effective_fingerprint_scope"] = "selected-build-inputs-v3"
             record["attempt_kind"] = "artifact-reacquire" if output.get("reacquire") else "explicit-retry"
             prior_outcome = state["candidate_outcomes"].get(version, {})
             record["attempted_fingerprints"] = _merge_fingerprints(
@@ -396,7 +490,8 @@ def record_source(args: argparse.Namespace) -> int:
         record.update({"source_resolution_status": "pin-mismatch",
                        "observed_chromium_revision": chromium_revision,
                        "observed_angle_revision": angle_revision,
-                       "source_pin_mismatch": True})
+                       "source_pin_mismatch": True,
+                       "source_pin_mismatch_reason": "exact-tag-pins-differ-from-persisted-expectation"})
         write(args.state, state)
         raise ValueError("exact Chrome tag resolved to different pins; observed pins were recorded and no build was started")
     if candidate.get("retry_failed_version") and expected is None and not candidate.get("unpinned_source_retry_acknowledged"):

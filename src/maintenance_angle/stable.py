@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Iterable
 
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
@@ -19,7 +19,8 @@ def version_key(value: str) -> tuple[int, int, int, int]:
     return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
 
 
-def select_candidate(payload: Any, baseline: str) -> dict[str, Any] | None:
+def select_candidate(payload: Any, baseline: str, *,
+                     excluded_versions: Iterable[str] = ()) -> dict[str, Any] | None:
     """Return the newest currently served 100% Mac Stable above baseline.
 
     VersionHistory's API is already scoped to ``mac`` and ``stable`` by the
@@ -27,6 +28,7 @@ def select_candidate(payload: Any, baseline: str) -> dict[str, Any] | None:
     unexpectedly broad API response fails closed.
     """
     baseline_key = version_key(baseline)
+    excluded = set(excluded_versions)
     if not isinstance(payload, dict) or not isinstance(payload.get("releases"), list):
         raise ReleaseError("VersionHistory response has no releases list")
     candidates: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
@@ -45,7 +47,7 @@ def select_candidate(payload: Any, baseline: str) -> dict[str, Any] | None:
         if not 0.0 <= float(fraction) <= 1.0:
             raise ReleaseError("release fraction is outside 0..1")
         key = version_key(version)
-        if key <= baseline_key or float(fraction) != 1.0:
+        if key <= baseline_key or float(fraction) != 1.0 or version in excluded:
             continue
         candidates.append((key, {
             "chrome_version": version,
