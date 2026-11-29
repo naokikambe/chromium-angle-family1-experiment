@@ -89,6 +89,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("scripts/resolve-chromium-source.py", text)
         self.assertIn("scripts/build-and-verify-angle.sh", text)
         self.assertIn("stable-monitor-checkpoint-${{ github.run_id }}", text)
+        self.assertIn("fetch-depth: 0", text)
         self.assertIn("steps.checkpoint.outcome == 'success'", text)
         self.assertIn("stable-monitor-state.json", text)
         self.assertIn("operation == 'recover_state'", text)
