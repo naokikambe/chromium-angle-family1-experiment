@@ -129,17 +129,21 @@ class MonitorStateTests(unittest.TestCase):
         self.assertEqual(candidate["reason"], "prior-failure-inputs-unknown")
 
     def test_old_fingerprint_without_comparable_input_metadata_is_held(self):
-        version = "158.0.1000.3"
+        version, fallback = "158.0.1000.4", "158.0.1000.3"
         failed = {"status": "CI_BUILD_FAILED", "run_id": "old-run",
                   "effective_fingerprint": "a" * 64, "attempted_fingerprints": ["a" * 64]}
         FakeClient.state = self._state("158.0.1000.2", failures={version: failed})
-        args = self.args(run_id="602a", fixture=self._release_fixture((version, 1.0)))
-        with patch.object(monitor, "effective_input_fingerprint", return_value="b" * 64), \
-                patch.object(monitor, "effective_inputs_unchanged_since", return_value=None):
+        args = self.args(run_id="602a", fixture=self._release_fixture((fallback, 1.0), (version, 1.0)))
+        with patch.object(monitor, "effective_input_fingerprint", return_value="b" * 64) as fingerprint, \
+                patch.object(monitor, "effective_inputs_unchanged_since", return_value=None) as compare:
             monitor.begin(args)
         candidate = json.loads(args.output.read_text())
         self.assertEqual(candidate["status"], "ACTION_REQUIRED")
+        self.assertEqual(candidate["chrome_version"], version)
         self.assertEqual(candidate["reason"], "prior-effective-inputs-not-comparable")
+        fingerprint.assert_called_once_with(monitor.ROOT, version)
+        compare.assert_called_once()
+        self.assertNotIn(fallback, json.loads(args.state.read_text())["candidate_outcomes"])
 
     def test_newer_eligible_version_takes_precedence_over_older_failed_version(self):
         older, newer = "158.0.1000.3", "158.0.1000.4"
@@ -152,7 +156,7 @@ class MonitorStateTests(unittest.TestCase):
             monitor.begin(args)
         self.assertEqual(json.loads(args.output.read_text())["chrome_version"], newer)
 
-    def test_held_newest_failure_does_not_starve_lower_untried_candidate(self):
+    def test_held_newest_failure_does_not_start_lower_untried_candidate(self):
         held, fallback = "158.0.1000.4", "158.0.1000.3"
         failed = {"status": "CI_BUILD_FAILED", "run_id": "held-run",
                   "effective_fingerprint": "a" * 64, "attempted_fingerprints": ["a" * 64]}
@@ -160,16 +164,18 @@ class MonitorStateTests(unittest.TestCase):
         fixture = self._release_fixture((fallback, 1.0), (held, 1.0))
         args = self.args(run_id="604", fixture=fixture)
 
-        def fingerprint(_root, version):
-            return "a" * 64 if version == held else "b" * 64
-
-        with patch.object(monitor, "effective_input_fingerprint", side_effect=fingerprint):
+        with patch.object(monitor, "effective_input_fingerprint", return_value="a" * 64) as fingerprint:
             monitor.begin(args)
         candidate = json.loads(args.output.read_text())
-        self.assertEqual(candidate["status"], "BUILD_CANDIDATE")
-        self.assertEqual(candidate["chrome_version"], fallback)
-        self.assertEqual(json.loads(args.state.read_text())["candidate_outcomes"][held]
-                         ["auto_retry_suppression_reason"], "same-effective-inputs-already-failed")
+        state = json.loads(args.state.read_text())
+        self.assertEqual(candidate["status"], "ACTION_REQUIRED")
+        self.assertEqual(candidate["chrome_version"], held)
+        self.assertEqual(candidate["reason"], "same-effective-inputs-already-failed")
+        fingerprint.assert_called_once_with(monitor.ROOT, held)
+        self.assertEqual(state["candidate_outcomes"][held]["auto_retry_suppression_reason"],
+                         "same-effective-inputs-already-failed")
+        self.assertNotIn(fallback, state["candidate_outcomes"])
+        self.assertFalse(any(record.get("chrome_version") == fallback for record in state["records"]))
 
     def test_new_candidate_persists_detection_and_exact_version(self):
         fixture = self.root / "releases.json"
@@ -187,21 +193,31 @@ class MonitorStateTests(unittest.TestCase):
 
     def test_fingerprint_inspection_failure_stops_and_recovers_when_inputs_are_inspectable(self):
         fixture = self.root / "releases.json"
-        fixture.write_text(json.dumps({"releases": [{"version": "157.0.300.2", "fraction": 1.0,
-                                                     "serving": {"startTime": "now"}}]}))
+        fallback = "157.0.300.1"
+        latest = "157.0.300.2"
+        fixture.write_text(json.dumps({"releases": [
+            {"version": fallback, "fraction": 1.0, "serving": {"startTime": "now"}},
+            {"version": latest, "fraction": 1.0, "serving": {"startTime": "now"}},
+        ]}))
         unavailable = self.args(run_id="100", fixture=fixture)
         with patch.object(monitor, "effective_input_fingerprint",
-                          side_effect=monitor.FingerprintError("synthetic unavailable input")):
+                          side_effect=monitor.FingerprintError("synthetic unavailable input")) as fingerprint:
             monitor.begin(unavailable)
         state = json.loads(unavailable.state.read_text())
-        self.assertEqual(json.loads(unavailable.output.read_text())["status"], "ACTION_REQUIRED")
-        self.assertEqual(state["candidate_outcomes"]["157.0.300.2"]["status"], "FINGERPRINT_UNAVAILABLE")
+        candidate = json.loads(unavailable.output.read_text())
+        self.assertEqual(candidate["status"], "ACTION_REQUIRED")
+        self.assertEqual(candidate["chrome_version"], latest)
+        fingerprint.assert_called_once_with(monitor.ROOT, latest)
+        self.assertEqual(state["candidate_outcomes"][latest]["status"], "FINGERPRINT_UNAVAILABLE")
+        self.assertNotIn(fallback, state["candidate_outcomes"])
 
         FakeClient.state = state
         restored = self.args(run_id="101", fixture=fixture)
         with patch.object(monitor, "effective_input_fingerprint", return_value="f" * 64):
             monitor.begin(restored)
-        self.assertEqual(json.loads(restored.output.read_text())["status"], "BUILD_CANDIDATE")
+        restored_candidate = json.loads(restored.output.read_text())
+        self.assertEqual(restored_candidate["status"], "BUILD_CANDIDATE")
+        self.assertEqual(restored_candidate["chrome_version"], latest)
 
     def test_manual_retry_fingerprint_failure_does_not_leave_a_false_active_attempt(self):
         version = "157.0.300.2"

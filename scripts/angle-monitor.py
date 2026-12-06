@@ -141,61 +141,47 @@ def _mark_retry_blocked(state: dict, version: str, reason: str) -> None:
 
 
 def _select_monitor_candidate(payload: dict, state: dict) -> tuple[dict, str | None]:
-    """Select the newest eligible release, skipping only candidates held by retry policy."""
+    """Select and assess exactly the newest eligible release for this run."""
     baseline = comparison_baseline(state)
-    excluded: set[str] = set()
-    held: list[tuple[str, str]] = []
-    while True:
-        candidate = select_candidate(payload, baseline, excluded_versions=excluded)
-        if candidate is None:
-            break
-        version = candidate["chrome_version"]
-        prior = state["candidate_outcomes"].get(version)
-        try:
-            fingerprint = effective_input_fingerprint(ROOT, version)
-        except FingerprintError as exc:
-            reason = "effective-input-fingerprint-unavailable"
-            _mark_retry_blocked(state, version, reason)
-            state["candidate_outcomes"][version].update({
-                "status": "FINGERPRINT_UNAVAILABLE", "fingerprint_inspection_error": str(exc)})
-            held.append((version, reason))
-            excluded.add(version)
-            continue
+    candidate = select_candidate(payload, baseline)
+    if candidate is None:
+        return ({"status": "NO_NEW_FULLY_ROLLED_OUT_STABLE"}, None)
 
-        block_reason = _attempt_block_reason(prior, fingerprint)
-        previous_fingerprint = prior.get("effective_fingerprint") if isinstance(prior, dict) else None
-        if (not block_reason and isinstance(previous_fingerprint, str) and
-                previous_fingerprint != fingerprint and isinstance(prior, dict) and
-                prior.get("status") in RETRYABLE_FAILURES and
-                prior.get("effective_fingerprint_scope") != "selected-build-inputs-v3"):
-            unchanged = effective_inputs_unchanged_since(
-                ROOT, version, prior.get("workflow_revision"),
-                _previous_build_inputs(state, version, prior))
-            if unchanged is True:
-                block_reason = "same-effective-inputs-already-failed"
-            elif unchanged is None:
-                reason = "prior-effective-inputs-not-comparable"
-                _mark_retry_blocked(state, version, reason)
-                held.append((version, reason))
-                excluded.add(version)
-                continue
-
-        if block_reason:
-            _mark_retry_blocked(state, version, block_reason)
-            held.append((version, block_reason))
-            excluded.add(version)
-            continue
-
-        return {**candidate, "status": "BUILD_CANDIDATE",
-                "effective_fingerprint": fingerprint}, fingerprint
-
-    if held:
-        version, reason = held[0]
-        outcome = state["candidate_outcomes"].get(version, {})
+    version = candidate["chrome_version"]
+    prior = state["candidate_outcomes"].get(version)
+    try:
+        fingerprint = effective_input_fingerprint(ROOT, version)
+    except FingerprintError as exc:
+        reason = "effective-input-fingerprint-unavailable"
+        _mark_retry_blocked(state, version, reason)
+        state["candidate_outcomes"][version].update({
+            "status": "FINGERPRINT_UNAVAILABLE", "fingerprint_inspection_error": str(exc)})
+        outcome = state["candidate_outcomes"][version]
         return ({"status": "ACTION_REQUIRED", "chrome_version": version, "reason": reason,
-                 "prior_run_id": outcome.get("run_id"),
-                 "held_versions": [held_version for held_version, _ in held]}, None)
-    return ({"status": "NO_NEW_FULLY_ROLLED_OUT_STABLE"}, None)
+                 "detail": str(exc), "prior_run_id": outcome.get("run_id")}, None)
+
+    block_reason = _attempt_block_reason(prior, fingerprint)
+    previous_fingerprint = prior.get("effective_fingerprint") if isinstance(prior, dict) else None
+    if (not block_reason and isinstance(previous_fingerprint, str) and
+            previous_fingerprint != fingerprint and isinstance(prior, dict) and
+            prior.get("status") in RETRYABLE_FAILURES and
+            prior.get("effective_fingerprint_scope") != "selected-build-inputs-v3"):
+        unchanged = effective_inputs_unchanged_since(
+            ROOT, version, prior.get("workflow_revision"),
+            _previous_build_inputs(state, version, prior))
+        if unchanged is True:
+            block_reason = "same-effective-inputs-already-failed"
+        elif unchanged is None:
+            block_reason = "prior-effective-inputs-not-comparable"
+
+    if block_reason:
+        _mark_retry_blocked(state, version, block_reason)
+        outcome = state["candidate_outcomes"].get(version, {})
+        return ({"status": "ACTION_REQUIRED", "chrome_version": version,
+                 "reason": block_reason, "effective_fingerprint": fingerprint,
+                 "prior_run_id": outcome.get("run_id")}, None)
+
+    return {**candidate, "status": "BUILD_CANDIDATE", "effective_fingerprint": fingerprint}, fingerprint
 
 
 def _merge_fingerprints(*values: list[str] | str) -> list[str]:
