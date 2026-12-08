@@ -2,7 +2,7 @@
 
 ## Current monitor behavior
 
-The historical records below predate the success-watermark and effective-fingerprint state. On the first scheduled run after that change reaches `main`, a schema-v1 failure for 158 has no fingerprint and is therefore kept as `ACTION_REQUIRED`; migration alone does not trigger a retry. The monitor first chooses the newest fully rolled-out Mac Stable above the last formally successful version. If 158 is still the newest eligible release, it is suppressed pending review. If a newer release exists, that newer version can be attempted without being blocked by 158. A normal scheduled attempt after a relevant-input change is limited to once for that new fingerprint. The explicit retry and expired-artifact re-acquire operations remain separate.
+The records below document the historical `.37` failure and subsequent repair. The scheduled monitor does not backfill it: `.37` is below the `.89` formal success watermark, and its fingerprint-free failure stays held for owner review. Scheduled automatic retry applies only to the newest eligible fully rolled out version when its selected build-input fingerprint changed. The explicit retry and expired-artifact re-acquire operations remain separate.
 
 ## State retrieval prerequisite found before the redirect fix
 
