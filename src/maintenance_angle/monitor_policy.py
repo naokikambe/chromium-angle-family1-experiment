@@ -24,7 +24,8 @@ ACTIVE_STATUSES = {"STABLE_RELEASE_DETECTED", "RETRY_REQUESTED", "REACQUIRE_REQU
 _CODE_MODULES = {"artifact.py", "chromium.py", "inputs.py"}
 _CODE_SCRIPTS = {
     "resolve-build-inputs.py", "resolve-chromium-source.py",
-    "write-angle-manifest.py", "verify-angle-artifact.py",
+    "prepare-pr-angle-inputs.py", "write-angle-manifest.py", "verify-angle-artifact.py",
+    "update-angle-shader-version.py",
 }
 _COMMON_EFFECTIVE_PATHS = {
     ".gitattributes", "LICENSE", "scripts/build-and-verify-angle.sh",
@@ -34,6 +35,7 @@ _COMMON_EFFECTIVE_PATHS = {
     "scripts/resolve-chromium-source.py", "scripts/write-angle-manifest.py",
     "scripts/verify-angle-artifact.py", "src/maintenance_angle/artifact.py",
     "src/maintenance_angle/chromium.py", "src/maintenance_angle/inputs.py",
+    "scripts/prepare-pr-angle-inputs.py", "scripts/update-angle-shader-version.py",
 }
 _BUILD_WORKFLOW_STEPS = (
     "Resolve the exact Chromium release tag and ANGLE pin",

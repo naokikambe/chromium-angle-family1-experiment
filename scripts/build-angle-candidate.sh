@@ -111,6 +111,23 @@ if paths != inputs["patch_apply_order"]:
     raise SystemExit("applied patch paths or order differ from catalog")
 subprocess.run(["git","-C",root,"diff","--cached","--check"], check=True)
 PY
+policy_api_version=$(python3 - "$inputs_json" <<'PY'
+import json, sys
+value=json.load(open(sys.argv[1], encoding="utf-8"))
+expected=value.get("patch_expected_shader_api_version")
+print(expected if expected is not None else "")
+PY
+)
+patch_version_increment=$(read_input patch_increment_shader_api_version)
+if [[ "$patch_version_increment" == "True" ]]; then
+  version_update=$(python3 "$repo_root/scripts/update-angle-shader-version.py" \
+    --header "$angle_root/include/GLSLANG/ShaderLang.h" --compatibility-patch "$patch_path")
+  printf '%s\n' "$version_update"
+  policy_api_version=$(sed -n 's/.*new=\([0-9][0-9]*\)$/\1/p' <<< "$version_update")
+  [[ -n "$policy_api_version" ]] || { printf 'shader API version updater returned no new value\n' >&2; exit 1; }
+  git -C "$angle_root" add include/GLSLANG/ShaderLang.h
+  git -C "$angle_root" diff --cached --check
+fi
 printf 'synthetic-source-policy-tests\n' > "${FAILURE_STAGE_FILE:-/dev/null}"
 python3 "$repo_root/tests/angle-policy/native-query-policy.py" \
   --apple-platform-utils "$angle_root/src/common/apple_platform_utils.mm" \
@@ -118,7 +135,6 @@ python3 "$repo_root/tests/angle-policy/native-query-policy.py" \
 python3 "$repo_root/tests/angle-policy/math-options-policy.py" \
   --mtl-utils "$angle_root/src/libANGLE/renderer/metal/mtl_utils.mm"
 policy_args=(--source-root "$angle_root")
-policy_api_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("patch_expected_shader_api_version") or "")' "$inputs_json")
 if [[ -n "$policy_api_version" ]]; then
   policy_args+=(--expected-sh-version "$policy_api_version")
 fi

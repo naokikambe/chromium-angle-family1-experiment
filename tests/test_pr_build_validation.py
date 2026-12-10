@@ -15,12 +15,35 @@ SPEC.loader.exec_module(prepare)
 class PrBuildInputTests(unittest.TestCase):
     def test_both_versions_resolve_exact_source_and_preserve_selection(self):
         for version, mode in (("156.0.8078.48", "catalog-baseline"),
-                              ("158.0.8127.37", "new-revision-candidate")):
+                              ("158.0.8127.37", "new-revision-candidate"),
+                              ("159.0.8154.59", "new-revision-candidate")):
             source = json.loads((ROOT / "catalog/chrome" / f"{version}.json").read_text())
             inputs = prepare.checked_inputs(ROOT / "catalog", version, source, "a" * 40)
             self.assertEqual(inputs["selection_mode"], mode)
             self.assertEqual(inputs["recipe"]["chrome_source"], version)
             self.assertEqual(inputs["workflow_revision"], "a" * 40)
+
+    def test_156_and_158_fixed_inputs_and_159_specific_inputs_resolve_exactly(self):
+        expected = {
+            "156.0.8078.48": ("metal-family1-v1", "dedac2c57daa69b72fe78bbde443f45d5a6cdfe128d4022049a35c0dbbf501b0",
+                               "macos-x64-metal-v1", "bea88d9ec894cb1ab875755be52c93b85ed9029d2f00a9f31363123e4d43d7ba"),
+            "158.0.8127.37": ("metal-family1-158-v1", "5a3956dbc6428cc6afe610b09a99d4eeaadedb6b8ac396e8e6ccd670a2983def",
+                               "macos-x64-metal-158-v1", "99966e8b1bdc647db9be1bf356716ecb0719aa03e151658ffd98e67aea67339a"),
+            "159.0.8154.59": ("metal-family1-159-v1", None,
+                               "macos-x64-metal-159-v1", None),
+        }
+        resolved = {}
+        for version in expected:
+            source = json.loads((ROOT / "catalog/chrome" / f"{version}.json").read_text())
+            inputs = prepare.checked_inputs(ROOT / "catalog", version, source, "a" * 40)
+            resolved[version] = (inputs["patchset_id"], inputs["patch_sha256"],
+                                 inputs["recipe_id"], inputs["recipe_sha256"])
+        for version in ("156.0.8078.48", "158.0.8127.37"):
+            self.assertEqual(resolved[version], expected[version])
+        self.assertEqual((resolved["159.0.8154.59"][0], resolved["159.0.8154.59"][2]),
+                         (expected["159.0.8154.59"][0], expected["159.0.8154.59"][2]))
+        self.assertTrue(resolved["159.0.8154.59"][1])
+        self.assertTrue(resolved["159.0.8154.59"][3])
 
     def test_source_drift_is_rejected_before_build(self):
         version = "158.0.8127.37"

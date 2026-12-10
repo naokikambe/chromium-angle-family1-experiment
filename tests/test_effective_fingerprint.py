@@ -88,6 +88,31 @@ class EffectiveFingerprintTests(unittest.TestCase):
                 with self.assertRaises(monitor_policy.FingerprintError):
                     monitor_policy.effective_input_fingerprint(root, VERSION)
 
+    def test_159_fingerprint_covers_its_patch_and_shader_version_processor(self):
+        version = "159.0.8154.59"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tracked = self.make_tree(root)
+            with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
+                paths = monitor_policy.effective_input_paths(root, version)
+                initial = monitor_policy.effective_input_fingerprint(root, version)
+                self.assertIn("scripts/update-angle-shader-version.py", paths)
+                self.assertIn("scripts/prepare-pr-angle-inputs.py", paths)
+                self.assertIn("patches/metal-family1-159-v1/runtime.patch", paths)
+                updater = root / "scripts/update-angle-shader-version.py"
+                updater.write_text(updater.read_text() + "\n# effective build behavior changed\n")
+                after_updater = monitor_policy.effective_input_fingerprint(root, version)
+                self.assertNotEqual(initial, after_updater)
+
+                patch_path = root / "patches/metal-family1-159-v1/runtime.patch"
+                patch_path.write_text(patch_path.read_text() + "\n# selected compatibility input changed\n")
+                patch_catalog = root / "catalog/patchsets/metal-family1-159-v1.json"
+                patch_data = json.loads(patch_catalog.read_text())
+                import hashlib
+                patch_data["patch_sha256"] = hashlib.sha256(patch_path.read_bytes()).hexdigest()
+                patch_catalog.write_text(json.dumps(patch_data, sort_keys=True))
+                self.assertNotEqual(after_updater, monitor_policy.effective_input_fingerprint(root, version))
+
     def test_scheduler_only_history_changes_do_not_trigger_a_retry(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

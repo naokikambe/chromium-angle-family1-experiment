@@ -71,6 +71,11 @@ def _validate_pair(patch: dict[str, Any], recipe: dict[str, Any], *,
         raise InputError("selected recipe is malformed")
     if recipe.get("patchset") != patch_id or recipe.get("angle_revision") != patch.get("angle_revision"):
         raise InputError("selected recipe and patchset do not form a consistent catalog pair")
+    increment_shader_api_version = patch.get("increment_shader_api_version", False)
+    if type(increment_shader_api_version) is not bool:
+        raise InputError("patchset has a malformed shader API version update setting")
+    if increment_shader_api_version and "patched_shader_api_version" in patch:
+        raise InputError("patchset duplicates its dynamic shader API version update")
     if known_version and (patch.get("angle_revision") != angle_revision or
                           recipe.get("chrome_source") != chrome_version or
                           recipe.get("angle_revision") != angle_revision):
@@ -188,6 +193,17 @@ def resolve_inputs(root: Path, chrome_version: str, chromium_revision: str,
         patch = _exact_entry(patch_entries, binding["patchset_id"], "baseline patchset")
         recipe = _exact_entry(recipe_entries, binding["recipe_id"], "baseline recipe")
         selection_mode = "catalog-baseline"
+    elif candidate_source_match is not None and "candidate_inputs" in candidate_source_match:
+        binding = candidate_source_match.get("candidate_inputs")
+        if not isinstance(binding, dict) or set(binding) != {"patchset_id", "recipe_id"}:
+            raise InputError("candidate Chrome mapping has malformed patch/recipe inputs")
+        patch = _exact_entry(patch_entries, binding["patchset_id"], "candidate patchset")
+        recipe = _exact_entry(recipe_entries, binding["recipe_id"], "candidate recipe")
+        _validate_pair(patch, recipe, chrome_version=chrome_version,
+                       angle_revision=angle_revision, known_version=False)
+        if recipe.get("chrome_source") != chrome_version:
+            raise InputError("candidate recipe does not reference its exact Chrome source mapping")
+        selection_mode = "new-revision-candidate"
     else:
         candidate_patches = [item for item in patch_entries if item.get("candidate_for_new_angle") is True]
         default_recipes = [item for item in recipe_entries if item.get("candidate_default") is True]
@@ -225,6 +241,7 @@ def resolve_inputs(root: Path, chrome_version: str, chromium_revision: str,
         "patch_source_blobs": patch["source_blobs"],
         "patch_source_revision": patch["angle_revision"],
         "patch_expected_shader_api_version": patch.get("patched_shader_api_version"),
+        "patch_increment_shader_api_version": patch.get("increment_shader_api_version", False),
         "patch_candidate_status": "catalog-match" if chrome_match else "unlisted-revision-candidate",
         "recipe": recipe,
         "architecture": recipe["architecture"],

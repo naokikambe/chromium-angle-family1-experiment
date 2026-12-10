@@ -119,7 +119,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("needs: synthetic-validation", text)
         self.assertIn("fail-fast: false", text)
         self.assertIn("max-parallel: 2", text)
-        self.assertIn("'156.0.8078.48', '158.0.8127.37'", text)
+        self.assertIn("'156.0.8078.48', '158.0.8127.37', '159.0.8154.59'", text)
+        self.assertIn("pr-validation-angle-macos-x86_64-chrome-%s-run-%s", text)
         self.assertIn("scripts/prepare-pr-angle-inputs.py", text)
         self.assertIn("scripts/build-and-verify-angle.sh", text)
         self.assertIn("retention-days: 7", text)
@@ -139,6 +140,8 @@ class WorkflowContractTests(unittest.TestCase):
                      "write-angle-manifest.py", "verify-angle-artifact.py"):
             self.assertIn(name, shared)
         self.assertIn('--build-key "$build_key"', shared)
+        builder = (ROOT / "scripts/build-angle-candidate.sh").read_text(encoding="utf-8")
+        self.assertIn("update-angle-shader-version.py", builder)
 
     def test_common_build_bootstraps_and_uses_the_pinned_depot_tools(self):
         text = (ROOT / "scripts/build-angle-candidate.sh").read_text(encoding="utf-8")

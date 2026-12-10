@@ -6,7 +6,7 @@ The catalog stores exact source mappings and separately identifies defaults for 
 
 Each `chrome/*.json` entry records the exact Chromium and ANGLE pins plus a `baseline_inputs` object with the required `patchset_id`, `patch_sha256`, `recipe_id`, and `recipe_sha256`. The resolver uses these bindings for known versions and rejects missing, duplicate, inconsistent, or hash-mismatched records.
 
-A source record with `candidate_only: true` is an exact pin record for investigation and retry checks. It deliberately has no `baseline_inputs` and is never resolved as a fixed reproduction. If the recorded version is requested, the resolver verifies its Chromium and ANGLE pins, then selects the candidate defaults with `new-revision-candidate` mode.
+A source record with `candidate_only: true` is an exact pin record for investigation and retry checks. It deliberately has no `baseline_inputs` and is never resolved as a fixed reproduction. Normally the resolver verifies its Chromium and ANGLE pins, then selects the candidate defaults with `new-revision-candidate` mode. A candidate record may also include a `candidate_inputs` pair to pin a version-specific patchset and recipe; the resolver uses that pair only for the exact recorded version. Chrome 159 uses this mapping while the existing Chrome 158 candidate defaults remain in place for unregistered versions.
 
 The patch hash is SHA-256 over the patch file bytes. The recipe hash is SHA-256 over canonical JSON (`sort_keys=True`, compact separators, UTF-8) after removing only `candidate_default`. That field selects a recipe for unregistered versions and does not change the build itself. The recipe ID and every other recipe field remain covered by the digest.
 
