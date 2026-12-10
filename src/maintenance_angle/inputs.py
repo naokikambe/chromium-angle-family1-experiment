@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .chromium import REVISION_RE
-from .stable import VERSION_RE
+from .stable import VERSION_RE, version_key
 
 HEX64 = set("0123456789abcdef")
 BASELINE_FIELDS = {"patchset_id", "patch_sha256", "recipe_id", "recipe_sha256"}
@@ -205,19 +205,51 @@ def resolve_inputs(root: Path, chrome_version: str, chromium_revision: str,
             raise InputError("candidate recipe does not reference its exact Chrome source mapping")
         selection_mode = "new-revision-candidate"
     else:
-        candidate_patches = [item for item in patch_entries if item.get("candidate_for_new_angle") is True]
-        default_recipes = [item for item in recipe_entries if item.get("candidate_default") is True]
-        if len(candidate_patches) != 1 or len(default_recipes) != 1:
-            raise InputError("unlisted revisions require exactly one candidate patchset and one default recipe")
-        patch, recipe = candidate_patches[0], default_recipes[0]
-        recipe_sources = [entry for entry in chrome_entries
-                          if entry.get("chrome_version") == recipe.get("chrome_source")]
-        if (len(recipe_sources) != 1 or recipe_sources[0].get("candidate_only") is not True or
-                "baseline_inputs" in recipe_sources[0]):
-            raise InputError("candidate default recipe must reference a separate candidate-only source mapping")
-        _validate_pair(patch, recipe, chrome_version=chrome_version,
-                       angle_revision=angle_revision, known_version=False)
-        selection_mode = "new-revision-candidate"
+        compatible_sources = []
+        if chrome_match is None:
+            target_key = version_key(chrome_version)
+            for entry in chrome_entries:
+                if (entry.get("candidate_only") is not True or
+                        "candidate_inputs" not in entry or
+                        entry.get("angle_revision") != angle_revision):
+                    continue
+                source_version = entry.get("chrome_version")
+                if not isinstance(source_version, str) or not VERSION_RE.fullmatch(source_version):
+                    raise InputError("candidate source mapping has a malformed Chrome version")
+                if version_key(source_version) <= target_key:
+                    compatible_sources.append(entry)
+
+        if compatible_sources:
+            newest_key = max(version_key(entry["chrome_version"]) for entry in compatible_sources)
+            newest_sources = [entry for entry in compatible_sources
+                              if version_key(entry["chrome_version"]) == newest_key]
+            if len(newest_sources) != 1:
+                raise InputError("unlisted Chrome ANGLE pin has ambiguous candidate inputs")
+            source = newest_sources[0]
+            binding = source.get("candidate_inputs")
+            if not isinstance(binding, dict) or set(binding) != {"patchset_id", "recipe_id"}:
+                raise InputError("candidate Chrome mapping has malformed patch/recipe inputs")
+            patch = _exact_entry(patch_entries, binding["patchset_id"], "candidate patchset")
+            recipe = _exact_entry(recipe_entries, binding["recipe_id"], "candidate recipe")
+            _validate_pair(patch, recipe, chrome_version=chrome_version,
+                           angle_revision=angle_revision, known_version=False)
+            if ("baseline_inputs" in source or recipe.get("chrome_source") != source["chrome_version"]):
+                raise InputError("candidate input pair disagrees with its candidate source mapping")
+            selection_mode = "new-revision-candidate"
+        else:
+            candidate_patches = [item for item in patch_entries if item.get("candidate_for_new_angle") is True]
+            default_recipes = [item for item in recipe_entries if item.get("candidate_default") is True]
+            if len(candidate_patches) != 1 or len(default_recipes) != 1:
+                raise InputError("unlisted revisions require exactly one candidate patchset and one default recipe")
+            patch, recipe = candidate_patches[0], default_recipes[0]
+            recipe_sources = [entry for entry in chrome_entries
+                              if entry.get("chrome_version") == recipe.get("chrome_source")]
+            if (len(recipe_sources) != 1 or recipe_sources[0].get("candidate_only") is not True or
+                    "baseline_inputs" in recipe_sources[0]):
+                raise InputError("candidate default recipe must reference a separate candidate-only source mapping")
+            _validate_pair(patch, recipe, chrome_version=chrome_version,
+                           angle_revision=angle_revision, known_version=False)
+            selection_mode = "new-revision-candidate"
 
     patch_hash, recipe_hash = selected_hashes(patch, recipe)
     key_payload = {

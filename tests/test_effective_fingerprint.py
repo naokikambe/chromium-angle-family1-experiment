@@ -97,12 +97,17 @@ class EffectiveFingerprintTests(unittest.TestCase):
                 paths = monitor_policy.effective_input_paths(root, version)
                 initial = monitor_policy.effective_input_fingerprint(root, version)
                 self.assertIn("scripts/update-angle-shader-version.py", paths)
-                self.assertIn("scripts/prepare-pr-angle-inputs.py", paths)
+                self.assertNotIn("scripts/prepare-pr-angle-inputs.py", paths)
                 self.assertIn("patches/metal-family1-159-v1/runtime.patch", paths)
+                pr_helper = root / "scripts/prepare-pr-angle-inputs.py"
+                pr_helper.write_text("# PR-only preparation behavior changed\n")
+                after_pr_helper = monitor_policy.effective_input_fingerprint(root, version)
+                self.assertEqual(initial, after_pr_helper)
+
                 updater = root / "scripts/update-angle-shader-version.py"
                 updater.write_text(updater.read_text() + "\n# effective build behavior changed\n")
                 after_updater = monitor_policy.effective_input_fingerprint(root, version)
-                self.assertNotEqual(initial, after_updater)
+                self.assertNotEqual(after_pr_helper, after_updater)
 
                 patch_path = root / "patches/metal-family1-159-v1/runtime.patch"
                 patch_path.write_text(patch_path.read_text() + "\n# selected compatibility input changed\n")
@@ -112,6 +117,20 @@ class EffectiveFingerprintTests(unittest.TestCase):
                 patch_data["patch_sha256"] = hashlib.sha256(patch_path.read_bytes()).hexdigest()
                 patch_catalog.write_text(json.dumps(patch_data, sort_keys=True))
                 self.assertNotEqual(after_updater, monitor_policy.effective_input_fingerprint(root, version))
+
+    def test_unlisted_newer_chrome_version_uses_matching_angle_candidate_fingerprint(self):
+        version = "159.0.8154.60"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tracked = self.make_tree(root)
+            with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
+                paths = monitor_policy.effective_input_paths(root, version)
+            self.assertIn("catalog/chrome/159.0.8154.59.json", paths)
+            self.assertIn("catalog/patchsets/metal-family1-159-v1.json", paths)
+            self.assertIn("catalog/recipes/macos-x64-metal-159-v1.json", paths)
+            self.assertIn("patches/metal-family1-159-v1/runtime.patch", paths)
+            self.assertNotIn("patches/metal-family1-158-v1/runtime.patch", paths)
+            self.assertNotIn("scripts/prepare-pr-angle-inputs.py", paths)
 
     def test_scheduler_only_history_changes_do_not_trigger_a_retry(self):
         with tempfile.TemporaryDirectory() as temp:
