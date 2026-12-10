@@ -112,6 +112,23 @@ class SharedBuildPathTests(unittest.TestCase):
             self.assertEqual(verify[-1], "a" * 64)
             manifest = json.loads(next(line for line in lines if '"write-angle-manifest.py"' in line))
             self.assertEqual(manifest[manifest.index("--ninja-version") + 1], "fixture ANGLE Ninja 1.2")
+            self.assertNotIn("--pr-validation", manifest)
+            self.assertNotIn("--pr-validation", verify)
+
+    def test_pr_artifact_name_uses_explicit_pr_only_manifest_verification(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            repo, inputs, trace, env = self.fixture(directory, "")
+            result = subprocess.run(["bash", str(ROOT / "scripts/build-and-verify-angle.sh"),
+                                     str(repo), str(inputs), str(directory / "output"),
+                                     "pr-validation-angle-macos-x86_64-chrome-158.0.8127.37-run-123"],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [json.loads(line) for line in trace.read_text().splitlines() if line.startswith("[")]
+            manifest = next(call for call in calls if call[0] == "write-angle-manifest.py")
+            verify = next(call for call in calls if call[0] == "verify-angle-artifact.py")
+            self.assertIn("--pr-validation", manifest)
+            self.assertIn("--pr-validation", verify)
 
     def test_build_or_binary_failure_prevents_manifest_creation(self):
         for failure in ("build-angle-candidate.sh", "verify-angle-binaries.sh"):

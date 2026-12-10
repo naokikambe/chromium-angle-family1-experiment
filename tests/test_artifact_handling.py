@@ -19,7 +19,7 @@ def make_artifact(directory: Path, *, chrome_version: str = "156.0.8078.48", run
                   recipe_sha256: str = "d" * 64, workflow_revision: str = "1" * 40,
                   chromium_revision: str = "a" * 40, angle_revision: str = "b" * 40,
                   build_key: str = "e" * 64, selection_mode: str = "catalog-baseline",
-                  patch_candidate_status: str = "catalog-match"):
+                  patch_candidate_status: str = "catalog-match", pr_validation: bool = False):
     directory.mkdir()
     (directory / "libEGL.dylib").write_bytes(b"synthetic egl")
     (directory / "libGLESv2.dylib").write_bytes(b"synthetic gles")
@@ -41,7 +41,8 @@ def make_artifact(directory: Path, *, chrome_version: str = "156.0.8078.48", run
         "selection_mode": selection_mode,
         "recipe_id": recipe_id, "recipe_sha256": recipe_sha256,
         "build_key": build_key, "depot_tools_revision": "f" * 40,
-        "run_id": run_id, "artifact_name": f"angle-macos-x86_64-chrome-{chrome_version}-run-{run_id}",
+        "run_id": run_id,
+        "artifact_name": f"{'pr-validation-' if pr_validation else ''}angle-macos-x86_64-chrome-{chrome_version}-run-{run_id}",
         "workflow_revision": workflow_revision,
         "created_at": "2026-11-15T00:00:00Z", "deployment_target": "13.0",
         "runner": "macos-15-intel", "xcode_version": "Xcode 16.4;Build 16F6",
@@ -59,6 +60,9 @@ def make_artifact(directory: Path, *, chrome_version: str = "156.0.8078.48", run
         "license_notices": {"licenses/NOTICE.txt": sha256(directory / "licenses/NOTICE.txt")},
         "device_compatibility": "not-assessed", "adoption_status": "not-assessed",
     }
+    if pr_validation:
+        manifest["artifact_role"] = "pr-validation"
+        manifest["stable_indexed"] = False
     manifest_path = directory / "ANGLE_ARTIFACT_MANIFEST.json"
     manifest["patch_sha256"] = sha256(directory / "runtime-patch.diff")
     manifest_path.write_text(json.dumps(manifest, sort_keys=True))
@@ -78,6 +82,21 @@ class ArtifactHandlingTests(unittest.TestCase):
             (directory / "LICENSE").write_text("changed\n")
             with self.assertRaises(ArtifactError):
                 verify_manifest(directory)
+
+    def test_pr_validation_manifest_requires_explicit_mode_and_stays_out_of_formal_index(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pr_directory = Path(temp) / "pr-artifact"
+            make_artifact(pr_directory, pr_validation=True)
+            verified = verify_manifest(pr_directory, expected_version="156.0.8078.48", pr_validation=True)
+            self.assertEqual(verified["artifact_role"], "pr-validation")
+            self.assertIs(verified["stable_indexed"], False)
+            with self.assertRaisesRegex(ArtifactError, "PR-only"):
+                verify_manifest(pr_directory)
+
+            formal_directory = Path(temp) / "formal-artifact"
+            make_artifact(formal_directory)
+            with self.assertRaisesRegex(ArtifactError, "PR-only"):
+                verify_manifest(formal_directory, pr_validation=True)
 
     def test_safe_extract_rejects_traversal_and_removes_partial_destination(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -186,6 +205,43 @@ class ArtifactHandlingTests(unittest.TestCase):
             self.assertEqual(manifest["recipe_sha256"], "c" * 64)
             self.assertEqual(manifest["selection_mode"], "new-revision-candidate")
             self.assertEqual(manifest["build_key"], "d" * 64)
+            self.assertEqual(manifest["artifact_name"],
+                             "angle-macos-x86_64-chrome-157.0.300.2-run-321")
+            self.assertNotIn("artifact_role", manifest)
+            self.assertNotIn("stable_indexed", manifest)
+
+            pr_name = "pr-validation-angle-macos-x86_64-chrome-157.0.300.2-run-321"
+            rejected_pr_name = subprocess.run([
+                sys.executable, str(ROOT / "scripts/write-angle-manifest.py"),
+                "--artifact-dir", str(artifact), "--inputs", str(input_path),
+                "--run-id", "321", "--artifact-name", pr_name,
+                "--xcode-version", "synthetic Xcode", "--sdk-version", "15.5",
+                "--clang-version", "synthetic clang", "--ninja-version", "1.12.1",
+            ], check=False, cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(rejected_pr_name.returncode, 0)
+            self.assertIn("invalid run ID or artifact name", rejected_pr_name.stderr)
+
+            subprocess.run([
+                sys.executable, str(ROOT / "scripts/write-angle-manifest.py"),
+                "--artifact-dir", str(artifact), "--inputs", str(input_path),
+                "--run-id", "321", "--artifact-name", pr_name,
+                "--xcode-version", "synthetic Xcode", "--sdk-version", "15.5",
+                "--clang-version", "synthetic clang", "--ninja-version", "1.12.1",
+                "--pr-validation",
+            ], check=True, cwd=ROOT, capture_output=True, text=True)
+            pr_manifest = verify_manifest(artifact, expected_version="157.0.300.2", pr_validation=True)
+            self.assertEqual(pr_manifest["artifact_name"], pr_name)
+            self.assertIs(pr_manifest["stable_indexed"], False)
+            cli_verify = subprocess.run([
+                sys.executable, str(ROOT / "scripts/verify-angle-artifact.py"), str(artifact),
+                "--version", "157.0.300.2", "--build-key", "d" * 64, "--pr-validation",
+            ], check=False, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(cli_verify.returncode, 0, cli_verify.stderr)
+            formal_cli_verify = subprocess.run([
+                sys.executable, str(ROOT / "scripts/verify-angle-artifact.py"), str(artifact),
+                "--version", "157.0.300.2", "--build-key", "d" * 64,
+            ], check=False, cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(formal_cli_verify.returncode, 0)
 
 
 if __name__ == "__main__":

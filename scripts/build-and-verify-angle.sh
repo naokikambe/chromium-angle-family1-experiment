@@ -43,12 +43,23 @@ ninja_version=$(sed -n 's/^ANGLE_NINJA_VERSION=//p' "$artifact_dir/build-environ
   printf 'build environment does not record the pinned ANGLE dependency Ninja version\n' >&2
   exit 1
 }
+
+run_artifact_manifest_tool() {
+  local tool=$1
+  shift
+  if [[ "$artifact_name" == pr-validation-angle-macos-x86_64-chrome-* ]]; then
+    python3 "$tool" "$@" --pr-validation
+  else
+    python3 "$tool" "$@"
+  fi
+}
+
 bash "$repo_root/scripts/verify-angle-binaries.sh" "$artifact_dir" "$architecture" "$deployment_target"
-python3 "$repo_root/scripts/write-angle-manifest.py" --artifact-dir "$artifact_dir" --inputs "$inputs_json" \
+run_artifact_manifest_tool "$repo_root/scripts/write-angle-manifest.py" --artifact-dir "$artifact_dir" --inputs "$inputs_json" \
   --run-id "$GITHUB_RUN_ID" --artifact-name "$artifact_name" \
   --xcode-version "$(xcodebuild -version | tr '\n' ';')" \
   --sdk-version "$(xcrun --show-sdk-version)" \
   --clang-version "$(xcrun clang --version | head -n 1)" \
   --ninja-version "$ninja_version"
-python3 "$repo_root/scripts/verify-angle-artifact.py" "$artifact_dir" \
+run_artifact_manifest_tool "$repo_root/scripts/verify-angle-artifact.py" "$artifact_dir" \
   --version "$chrome_version" --architecture "$architecture" --build-key "$build_key"

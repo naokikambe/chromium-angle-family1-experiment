@@ -26,12 +26,18 @@ def main() -> int:
     parser.add_argument("--inputs", required=True, type=Path)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--artifact-name", required=True)
+    parser.add_argument("--pr-validation", action="store_true",
+                        help="mark and validate a PR-only artifact name")
     parser.add_argument("--xcode-version", required=True)
     parser.add_argument("--sdk-version", required=True)
     parser.add_argument("--clang-version", required=True)
     parser.add_argument("--ninja-version", required=True)
     args = parser.parse_args()
-    if not args.run_id.isdigit() or not re.fullmatch(r"angle-macos-x86_64-chrome-[0-9.]+-run-[0-9]+", args.artifact_name):
+    formal_name = re.fullmatch(r"angle-macos-x86_64-chrome-[0-9.]+-run-[0-9]+", args.artifact_name)
+    pr_name = re.fullmatch(r"pr-validation-angle-macos-x86_64-chrome-[0-9.]+-run-[0-9]+",
+                           args.artifact_name)
+    invalid_name = not pr_name if args.pr_validation else not formal_name
+    if not args.run_id.isdigit() or invalid_name:
         parser.error("invalid run ID or artifact name")
     artifact_dir = args.artifact_dir.resolve(strict=True)
     inputs = json.loads(args.inputs.read_text(encoding="utf-8"))
@@ -79,6 +85,9 @@ def main() -> int:
         "device_compatibility": "not-assessed",
         "adoption_status": "not-assessed",
     }
+    if args.pr_validation:
+        manifest["artifact_role"] = "pr-validation"
+        manifest["stable_indexed"] = False
     manifest_path = artifact_dir / "ANGLE_ARTIFACT_MANIFEST.json"
     manifest_path.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     (artifact_dir / "ANGLE_ARTIFACT_MANIFEST.sha256").write_text(
