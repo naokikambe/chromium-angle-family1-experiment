@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "kind": "patchset",
+  "id": "metal-family1-159-v1",
+  "candidate_for_new_angle": false,
+  "angle_revision": "2ec7b6db14f29fe82a4e69f8037811717b9cd92f",
+  "patch_path": "patches/metal-family1-159-v1/runtime.patch",
+  "patch_sha256": "0b157c974f73f71474c29246b23f4dea09bfd80bdc0bd9931c95aa033bb19a8e",
+  "apply_order": [
+    "include/GLSLANG/ShaderLang.h",
+    "src/common/apple_platform_utils.mm",
+    "src/compiler/translator/msl/EmitMetal.cpp",
+    "src/libANGLE/renderer/metal/ShaderMtl.mm",
+    "src/libANGLE/renderer/metal/mtl_utils.mm"
+  ],
+  "source_blobs": {
+    "include/GLSLANG/ShaderLang.h": "e6e789f77aee9f214f1b63e6875426f5505daa9b",
+    "src/common/apple_platform_utils.mm": "635abb6f2f9040e6efa8488beac7ebf0822a6906",
+    "src/compiler/translator/msl/EmitMetal.cpp": "af2496c15b95e2ded59a7abb05d96b5f30af8374",
+    "src/libANGLE/renderer/metal/ShaderMtl.mm": "5e2b44a0363fedbf58a7c976cb8d1975e938ab5f",
+    "src/libANGLE/renderer/metal/mtl_utils.mm": "6912d1cf0d70fc483a49815be223b7c8f5f7a7b3"
+  },
+  "increment_shader_api_version": true
+}

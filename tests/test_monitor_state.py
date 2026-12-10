@@ -12,6 +12,7 @@ import zipfile
 from src.maintenance_angle.local import LocalError, fetch_artifact, find_index_record
 from src.maintenance_angle.artifact import sha256
 from src.maintenance_angle.github_artifacts import GitHubActionsArtifacts
+from src.maintenance_angle import monitor_policy
 from src.maintenance_angle.monitor_policy import confirm_final_state, normalize_state, update_outcome
 from src.maintenance_angle.inputs import resolve_inputs
 from tests.test_artifact_handling import make_artifact
@@ -176,6 +177,53 @@ class MonitorStateTests(unittest.TestCase):
                          "same-effective-inputs-already-failed")
         self.assertNotIn(fallback, state["candidate_outcomes"])
         self.assertFalse(any(record.get("chrome_version") == fallback for record in state["records"]))
+
+    def test_saved_159_failure_retries_only_after_effective_inputs_change(self):
+        fixture_path = ROOT / "tests/fixtures/159-stable-failed-state.json"
+        saved = json.loads(fixture_path.read_text(encoding="utf-8"))
+        version = "159.0.8154.59"
+        prior = saved["candidate_outcomes"][version]
+        self.assertEqual(prior["effective_fingerprint"],
+                         "f733eca467d5ffce772c2293155e0ae17e8b2d19d8285bb3b39eea6f74283736")
+        releases = self._release_fixture(("159.0.8154.59", 1.0), ("159.0.8154.60", 0.4))
+
+        FakeClient.state = copy.deepcopy(saved)
+        held_args = self.args(run_id="synthetic-before-fix", fixture=releases)
+        with patch.object(monitor, "effective_input_fingerprint",
+                          return_value=prior["effective_fingerprint"]):
+            monitor.begin(held_args)
+        held = json.loads(held_args.output.read_text(encoding="utf-8"))
+        self.assertEqual(held["status"], "ACTION_REQUIRED")
+        self.assertEqual(held["chrome_version"], version)
+        self.assertEqual(held["reason"], "same-effective-inputs-already-failed")
+
+        current = monitor_policy.effective_input_fingerprint(ROOT, version)
+        self.assertNotEqual(current, prior["effective_fingerprint"])
+        effective_paths = monitor_policy.effective_input_paths(ROOT, version)
+        self.assertIn("scripts/update-angle-shader-version.py", effective_paths)
+        self.assertIn("patches/metal-family1-159-v1/runtime.patch", effective_paths)
+        FakeClient.state = copy.deepcopy(saved)
+        retry_args = self.args(run_id="synthetic-after-fix", fixture=releases)
+        with patch.object(monitor, "effective_input_fingerprint", return_value=current):
+            monitor.begin(retry_args)
+        retried = json.loads(retry_args.output.read_text(encoding="utf-8"))
+        self.assertEqual(retried["status"], "BUILD_CANDIDATE")
+        self.assertEqual(retried["chrome_version"], version)
+        self.assertEqual(retried["effective_fingerprint"], current)
+
+    def test_newer_eligible_release_precedes_saved_159_failure(self):
+        saved = json.loads((ROOT / "tests/fixtures/159-stable-failed-state.json").read_text(encoding="utf-8"))
+        FakeClient.state = copy.deepcopy(saved)
+        fixture = self._release_fixture(("159.0.8154.59", 1.0), ("159.0.8154.60", 1.0))
+        args = self.args(run_id="synthetic-newer-stable", fixture=fixture)
+        with patch.object(monitor, "effective_input_fingerprint", return_value="a" * 64):
+            monitor.begin(args)
+        selected = json.loads(args.output.read_text(encoding="utf-8"))
+        self.assertEqual(selected["status"], "BUILD_CANDIDATE")
+        self.assertEqual(selected["chrome_version"], "159.0.8154.60")
+        updated_state = json.loads(args.state.read_text())
+        self.assertEqual(updated_state["candidate_outcomes"]["159.0.8154.59"],
+                         saved["candidate_outcomes"]["159.0.8154.59"])
 
     def test_new_candidate_persists_detection_and_exact_version(self):
         fixture = self.root / "releases.json"

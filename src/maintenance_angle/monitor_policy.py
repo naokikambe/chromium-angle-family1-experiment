@@ -25,6 +25,7 @@ _CODE_MODULES = {"artifact.py", "chromium.py", "inputs.py"}
 _CODE_SCRIPTS = {
     "resolve-build-inputs.py", "resolve-chromium-source.py",
     "write-angle-manifest.py", "verify-angle-artifact.py",
+    "update-angle-shader-version.py",
 }
 _COMMON_EFFECTIVE_PATHS = {
     ".gitattributes", "LICENSE", "scripts/build-and-verify-angle.sh",
@@ -34,6 +35,7 @@ _COMMON_EFFECTIVE_PATHS = {
     "scripts/resolve-chromium-source.py", "scripts/write-angle-manifest.py",
     "scripts/verify-angle-artifact.py", "src/maintenance_angle/artifact.py",
     "src/maintenance_angle/chromium.py", "src/maintenance_angle/inputs.py",
+    "scripts/update-angle-shader-version.py",
 }
 _BUILD_WORKFLOW_STEPS = (
     "Resolve the exact Chromium release tag and ANGLE pin",
@@ -105,11 +107,13 @@ def effective_input_paths(root: Path, chrome_version: str) -> list[str]:
     catalog = root / "catalog"
     chrome_files = sorted((catalog / "chrome").glob("*.json"))
     matches = []
+    chrome_entries = []
     for path in chrome_files:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise FingerprintError("Chrome source catalog cannot be inspected") from exc
+        chrome_entries.append((path, data))
         if data.get("chrome_version") == chrome_version:
             matches.append((path, data))
     if len(matches) > 1:
@@ -124,17 +128,40 @@ def effective_input_paths(root: Path, chrome_version: str) -> list[str]:
             raise FingerprintError("Chrome source catalog has no ANGLE pin")
     else:
         angle_revision = ""
-        for path in sorted((catalog / "patchsets").glob("*.json")):
-            try:
-                item = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise FingerprintError("candidate patch catalog cannot be inspected") from exc
-            if item.get("candidate_for_new_angle") is True:
-                if angle_revision:
-                    raise FingerprintError("candidate patch selection is ambiguous")
-                angle_revision = item.get("angle_revision", "")
-        if not isinstance(angle_revision, str) or len(angle_revision) != 40:
-            raise FingerprintError("candidate patch has no exact ANGLE pin")
+        target_key = version_key(chrome_version)
+        compatible_sources = []
+        for path, item in chrome_entries:
+            if (item.get("candidate_only") is not True or
+                    not isinstance(item.get("candidate_inputs"), dict)):
+                continue
+            source_version = item.get("chrome_version")
+            if not isinstance(source_version, str) or not _valid_version(source_version):
+                raise FingerprintError("candidate Chrome source version cannot be inspected")
+            if version_key(source_version) <= target_key:
+                compatible_sources.append((path, item))
+        if compatible_sources:
+            newest_key = max(version_key(item["chrome_version"]) for _, item in compatible_sources)
+            newest = [(path, item) for path, item in compatible_sources
+                      if version_key(item["chrome_version"]) == newest_key]
+            if len(newest) != 1:
+                raise FingerprintError("candidate Chrome source mapping is ambiguous")
+            source_path, source = newest[0]
+            paths.add(source_path.relative_to(root).as_posix())
+            chromium_revision = source.get("chromium_revision", chromium_revision)
+            angle_revision = source.get("angle_revision", "")
+        else:
+            for path in sorted((catalog / "patchsets").glob("*.json")):
+                try:
+                    item = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise FingerprintError("candidate patch catalog cannot be inspected") from exc
+                if item.get("candidate_for_new_angle") is True:
+                    if angle_revision:
+                        raise FingerprintError("candidate patch selection is ambiguous")
+                    angle_revision = item.get("angle_revision", "")
+        if (not isinstance(angle_revision, str) or len(angle_revision) != 40 or
+                any(char not in "0123456789abcdef" for char in angle_revision)):
+            raise FingerprintError("candidate source mapping has no exact ANGLE pin")
     try:
         resolved = resolve_inputs(catalog, chrome_version, chromium_revision,
                                   angle_revision, "0" * 40)

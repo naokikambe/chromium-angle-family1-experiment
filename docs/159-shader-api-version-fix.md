@@ -1,0 +1,9 @@
+# Chrome 159 ANGLE shader API version update
+
+Chrome `159.0.8154.59` resolves to Chromium `feb46ee808abee961e9321277b70b55697d3f8ad` and ANGLE `2ec7b6db14f29fe82a4e69f8037811717b9cd92f`. The saved Stable run `48293359842` used the 158 patchset. Its fixed `ShaderLang.h` hunk changes `ANGLE_SH_VERSION` from 426 to 427, while this ANGLE source defines 428, so `git apply --check` fails at that hunk.
+
+The 159 compatibility patch removes that version-only hunk and retains all five functional file changes. The selected patchset declares `increment_shader_api_version: true`; the shared ANGLE build reads the single integer definition from the pinned source, verifies that the compatibility patch does not also change it, and increments it once. The updater validates the definition format and count, checks that only that line changed, and logs old and new values. The 159 input produces `428` → `429`. Chrome 156 and 158 retain their existing fixed patch and recipe inputs.
+
+The Stable monitor and PR validation resolve Chrome 159 through the same version-specific candidate patchset and recipe, then use the shared `build-and-verify-angle.sh` path. The saved 159 failure is a synthetic fixture in the monitor regression test: unchanged inputs remain held, changed effective inputs make 159 eligible for the next scheduled attempt while it remains the newest fully rolled out Mac Stable release, and a newer eligible release takes precedence. The test does not write monitor production state or force a version selection.
+
+PR validation builds 156, 158, and 159 and stores outputs under `pr-validation-*` for seven days with `PR_VALIDATION.json`. These are PR checks and are not formal Stable artifacts. Only the scheduled main-branch monitor writes the formal artifact index and publishes 90-day formal outputs.

@@ -14,9 +14,11 @@ Repository changes are reviewed on a dedicated local branch based on a verified 
 - Recipe: `macos-x64-metal-v1` (build-recipe SHA-256 `bea88d9ec894cb1ab875755be52c93b85ed9029d2f00a9f31363123e4d43d7ba`)
 - Recipe target: x86_64, `macos-15-intel`, Xcode 16.4, SDK 15.5, deployment target 13.0
 
-The 156 source, patchset, and recipe binding is versioned under [`catalog/`](catalog/README.md). The resolver uses that exact binding for the known version; changing the new-version candidate defaults does not change the 156 reproduction. A separately selected alternate recipe is recorded as an explicit trial. Unregistered versions continue to use the unique designated candidate patchset and default recipe. PR validation checks the proposed merge with `main`, then builds the exact 156 and 158 sources through the same build and verification script as the monitor and baseline reproduction. A configured build is not evidence of a successful run; inspect both matrix results before integration. The scheduled monitor remains guarded to `main`.
+The 156 source, patchset, and recipe binding is versioned under [`catalog/`](catalog/README.md). The resolver uses that exact binding for the known version; changing the new-version candidate defaults does not change the 156 reproduction. A separately selected alternate recipe is recorded as an explicit trial. Unregistered versions continue to use the unique designated candidate patchset and default recipe. Chrome 159.0.8154.59 has an exact candidate source, patchset, and recipe mapping; its selected patch uses a checked build-time `ANGLE_SH_VERSION` increment. PR validation checks the proposed merge with `main`, then builds the exact 156, 158, and 159 sources through the same build and verification script as the monitor and baseline reproduction. PR-only artifacts are named `pr-validation-*`, marked non-formal, and retained for seven days. A configured build is not evidence of a successful run; inspect every matrix result before integration. The scheduled monitor remains guarded to `main`.
 
 Chrome 158.0.8127.37 is recorded as a candidate-only source mapping with its own patchset and recipe; it is not a fixed baseline. Its addition left the Chrome 156 reproduction pins and patch bytes unchanged.
+
+See [the Chrome 159 shader API version repair](docs/159-shader-api-version-fix.md) for the ANGLE patch failure, guarded build-time version update, and automatic retry coverage.
 
 ## Workflows
 
