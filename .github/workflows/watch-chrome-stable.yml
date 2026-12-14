@@ -72,6 +72,8 @@ jobs:
             printf 'CANDIDATE_FILE=%s/stable-candidate.json\n' "$RUNNER_TEMP"
             printf 'STATE_FILE=%s/stable-monitor-state.json\n' "$RUNNER_TEMP"
             printf 'INPUTS_FILE=%s/build-inputs.json\n' "$RUNNER_TEMP"
+            printf 'CHROMIUM_INPUTS_FILE=%s/chromium-inputs.json\n' "$RUNNER_TEMP"
+            printf 'CHROMIUM_SOURCE_DIR=%s/chromium-source\n' "$RUNNER_TEMP"
             printf 'ARTIFACT_DIR=%s/angle-candidate\n' "$RUNNER_TEMP"
             printf 'FAILURE_STAGE_FILE=%s/angle-failure-stage\n' "$RUNNER_TEMP"
           } >> "$GITHUB_ENV"
@@ -89,6 +91,8 @@ jobs:
           printf 'release-detection\n' > "$FAILURE_STAGE_FILE"
           begin_args=(--operation "$MONITOR_OPERATION" --repository "$REPOSITORY" --run-id "$GITHUB_RUN_ID"
             --state "$STATE_FILE" --output "$CANDIDATE_FILE" --github-output "$GITHUB_OUTPUT"
+            --chromium-source-output "$CHROMIUM_INPUTS_FILE" --chromium-source-checkout "$CHROMIUM_SOURCE_DIR"
+            --build-inputs-output "$INPUTS_FILE" --workflow-revision "$GITHUB_SHA"
             --reacquire-version "$REACQUIRE_VERSION" --retry-failed-version "$RETRY_FAILED_VERSION")
           if [[ "$CONFIRM_UNPINNED_RETRY" == "true" ]]; then
             begin_args+=(--confirm-unpinned-retry)
@@ -106,31 +110,17 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      - name: Resolve the exact Chromium release tag and ANGLE pin
+      - name: Verify and record the exact Chromium release tag and ANGLE pin
         id: source
         if: steps.monitor.outputs.status == 'BUILD_CANDIDATE' && steps.checkpoint.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
-          printf 'official-tag-resolution\n' > "$FAILURE_STAGE_FILE"
-          version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["chrome_version"])' "$CANDIDATE_FILE")
-          mkdir -p "$RUNNER_TEMP/chromium-source"
-          git -C "$RUNNER_TEMP/chromium-source" init -q
-          git -C "$RUNNER_TEMP/chromium-source" remote add origin https://chromium.googlesource.com/chromium/src.git
-          git -C "$RUNNER_TEMP/chromium-source" fetch --depth=1 origin "refs/tags/$version:refs/tags/$version"
-          git -C "$RUNNER_TEMP/chromium-source" checkout --detach "refs/tags/$version"
-          python3 scripts/resolve-chromium-source.py --repo "$RUNNER_TEMP/chromium-source" \
-            --expected-version "$version" > "$RUNNER_TEMP/chromium-inputs.json"
           printf 'source-pin-comparison\n' > "$FAILURE_STAGE_FILE"
+          version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["chrome_version"])' "$CANDIDATE_FILE")
           python3 scripts/angle-monitor.py record-source --run-id "$GITHUB_RUN_ID" \
-            --state "$STATE_FILE" --candidate "$CANDIDATE_FILE" \
-            --source "$RUNNER_TEMP/chromium-inputs.json"
-          chromium_revision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["chromium_revision"])' "$RUNNER_TEMP/chromium-inputs.json")
-          angle_revision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["angle_revision"])' "$RUNNER_TEMP/chromium-inputs.json")
+            --state "$STATE_FILE" --candidate "$CANDIDATE_FILE" --source "$CHROMIUM_INPUTS_FILE"
           printf 'candidate-input-resolution\n' > "$FAILURE_STAGE_FILE"
-          python3 scripts/resolve-build-inputs.py --chrome-version "$version" \
-            --chromium-revision "$chromium_revision" --angle-revision "$angle_revision" \
-            --workflow-revision "$GITHUB_SHA" > "$INPUTS_FILE"
           python3 scripts/angle-monitor.py record-inputs --run-id "$GITHUB_RUN_ID" \
             --state "$STATE_FILE" --candidate "$CANDIDATE_FILE" --inputs "$INPUTS_FILE"
           printf 'input-checkpoint\n' > "$FAILURE_STAGE_FILE"

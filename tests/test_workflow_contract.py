@@ -65,6 +65,8 @@ class WorkflowContractTests(unittest.TestCase):
             ("CANDIDATE_FILE", "stable-candidate.json"),
             ("STATE_FILE", "stable-monitor-state.json"),
             ("INPUTS_FILE", "build-inputs.json"),
+            ("CHROMIUM_INPUTS_FILE", "chromium-inputs.json"),
+            ("CHROMIUM_SOURCE_DIR", "chromium-source"),
             ("ARTIFACT_DIR", "angle-candidate"),
             ("FAILURE_STAGE_FILE", "angle-failure-stage"),
         ):
@@ -86,7 +88,13 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("if: github.ref == 'refs/heads/main'", text)
         self.assertEqual(text.count("retention-days: 90"), 5)
         self.assertIn("--run-id \"$GITHUB_RUN_ID\"", text)
-        self.assertIn("scripts/resolve-chromium-source.py", text)
+        self.assertIn("--chromium-source-output \"$CHROMIUM_INPUTS_FILE\"", text)
+        self.assertIn("--chromium-source-checkout \"$CHROMIUM_SOURCE_DIR\"", text)
+        self.assertIn("--build-inputs-output \"$INPUTS_FILE\"", text)
+        self.assertIn("--workflow-revision \"$GITHUB_SHA\"", text)
+        self.assertIn("python3 scripts/angle-monitor.py record-source", text)
+        self.assertNotIn("git fetch --depth=1 origin", text)
+        self.assertNotIn("python3 scripts/resolve-build-inputs.py", text)
         self.assertIn("scripts/build-and-verify-angle.sh", text)
         self.assertIn("stable-monitor-checkpoint-${{ github.run_id }}", text)
         self.assertIn("fetch-depth: 0", text)

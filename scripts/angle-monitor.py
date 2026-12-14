@@ -12,6 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from src.maintenance_angle.github_artifacts import GitHubActionsArtifacts, GitHubError, usable_artifact  # noqa: E402
+from src.maintenance_angle.chromium import SourceError, fetch_chromium_tag_source  # noqa: E402
+from src.maintenance_angle.inputs import InputError, resolve_inputs  # noqa: E402
 from src.maintenance_angle.monitor_policy import (  # noqa: E402
     ACTIVE_STATUSES, FAILED_STATUSES, FingerprintError, STATE_SCHEMA_V2,
     comparison_baseline, effective_input_fingerprint, effective_inputs_unchanged_since,
@@ -140,17 +142,63 @@ def _mark_retry_blocked(state: dict, version: str, reason: str) -> None:
             break
 
 
-def _select_monitor_candidate(payload: dict, state: dict) -> tuple[dict, str | None]:
+def _resolve_current_source(args: argparse.Namespace, version: str) -> dict[str, str]:
+    checkout = getattr(args, "chromium_source_checkout", None)
+    output = getattr(args, "chromium_source_output", None)
+    if not isinstance(checkout, Path) or not isinstance(output, Path):
+        raise SourceError("exact Chromium source output paths are required")
+    source = fetch_chromium_tag_source(version, checkout)
+    if source.get("chrome_version") != version:
+        raise SourceError("resolved Chromium source differs from the selected Chrome version")
+    write(output, source)
+    return source
+
+
+def _resolve_build_inputs(args: argparse.Namespace, version: str,
+                          source: dict[str, str]) -> dict:
+    workflow_revision = getattr(args, "workflow_revision", "0" * 40)
+    if not isinstance(workflow_revision, str) or not SHA1.fullmatch(workflow_revision):
+        raise FingerprintError("workflow revision is unavailable for build input resolution")
+    try:
+        inputs = resolve_inputs(ROOT / "catalog", version, source["chromium_revision"],
+                                source["angle_revision"], workflow_revision)
+    except (InputError, OSError, json.JSONDecodeError, KeyError) as exc:
+        raise FingerprintError("selected version patch and recipe cannot be resolved") from exc
+    output = getattr(args, "build_inputs_output", None)
+    if output is not None:
+        if not isinstance(output, Path):
+            raise FingerprintError("build input output path is malformed")
+        write(output, inputs)
+    return inputs
+
+
+def _select_monitor_candidate(payload: dict, state: dict,
+                              args: argparse.Namespace) -> tuple[dict, str | None, dict | None, dict | None]:
     """Select and assess exactly the newest eligible release for this run."""
     baseline = comparison_baseline(state)
     candidate = select_candidate(payload, baseline)
     if candidate is None:
-        return ({"status": "NO_NEW_FULLY_ROLLED_OUT_STABLE"}, None)
+        return ({"status": "NO_NEW_FULLY_ROLLED_OUT_STABLE"}, None, None, None)
 
     version = candidate["chrome_version"]
     prior = state["candidate_outcomes"].get(version)
     try:
-        fingerprint = effective_input_fingerprint(ROOT, version)
+        source = _resolve_current_source(args, version)
+    except SourceError as exc:
+        reason = "exact-source-pins-unavailable"
+        state["records"].append({
+            "chrome_version": version, "platform": "macOS", "architecture": "x86_64",
+            "status": "SOURCE_RESOLUTION_FAILED", "reason": reason,
+            "failure_stage": "official-tag-resolution", "run_id": str(args.run_id),
+            "source_resolution_error": str(exc),
+            "detected_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        })
+        return ({"status": "ACTION_REQUIRED", "chrome_version": version,
+                 "reason": reason, "detail": str(exc)}, None, None, None)
+    try:
+        resolved_inputs = _resolve_build_inputs(args, version, source)
+        fingerprint = effective_input_fingerprint(
+            ROOT, version, source["chromium_revision"], source["angle_revision"], resolved_inputs)
     except FingerprintError as exc:
         reason = "effective-input-fingerprint-unavailable"
         _mark_retry_blocked(state, version, reason)
@@ -158,7 +206,7 @@ def _select_monitor_candidate(payload: dict, state: dict) -> tuple[dict, str | N
             "status": "FINGERPRINT_UNAVAILABLE", "fingerprint_inspection_error": str(exc)})
         outcome = state["candidate_outcomes"][version]
         return ({"status": "ACTION_REQUIRED", "chrome_version": version, "reason": reason,
-                 "detail": str(exc), "prior_run_id": outcome.get("run_id")}, None)
+                 "detail": str(exc), "prior_run_id": outcome.get("run_id")}, None, source, None)
 
     block_reason = _attempt_block_reason(prior, fingerprint)
     previous_fingerprint = prior.get("effective_fingerprint") if isinstance(prior, dict) else None
@@ -168,7 +216,7 @@ def _select_monitor_candidate(payload: dict, state: dict) -> tuple[dict, str | N
             prior.get("effective_fingerprint_scope") != "selected-build-inputs-v3"):
         unchanged = effective_inputs_unchanged_since(
             ROOT, version, prior.get("workflow_revision"),
-            _previous_build_inputs(state, version, prior))
+            _previous_build_inputs(state, version, prior), source)
         if unchanged is True:
             block_reason = "same-effective-inputs-already-failed"
         elif unchanged is None:
@@ -179,9 +227,10 @@ def _select_monitor_candidate(payload: dict, state: dict) -> tuple[dict, str | N
         outcome = state["candidate_outcomes"].get(version, {})
         return ({"status": "ACTION_REQUIRED", "chrome_version": version,
                  "reason": block_reason, "effective_fingerprint": fingerprint,
-                 "prior_run_id": outcome.get("run_id")}, None)
+                 "prior_run_id": outcome.get("run_id")}, None, source, resolved_inputs)
 
-    return {**candidate, "status": "BUILD_CANDIDATE", "effective_fingerprint": fingerprint}, fingerprint
+    return ({**candidate, "status": "BUILD_CANDIDATE", "effective_fingerprint": fingerprint},
+            fingerprint, source, resolved_inputs)
 
 
 def _merge_fingerprints(*values: list[str] | str) -> list[str]:
@@ -225,6 +274,9 @@ def begin(args: argparse.Namespace) -> int:
     reacquire_version = args.reacquire_version
     retry_version = getattr(args, "retry_failed_version", "")
     operation = getattr(args, "operation", "monitor")
+    preselected_fingerprint = None
+    preselected_source = None
+    preselected_inputs = None
     if operation == "reacquire_expired_artifact" and not reacquire_version:
         raise ValueError("the expired-artifact operation requires an exact version")
     if operation == "retry_failed_version" and not retry_version:
@@ -346,7 +398,8 @@ def begin(args: argparse.Namespace) -> int:
                       "reacquire_of_artifact_id": old.get("artifact_id")}
     elif operation == "monitor":
         payload = json.loads(args.fixture.read_text(encoding="utf-8")) if args.fixture else fetch_releases()
-        output, preselected_fingerprint = _select_monitor_candidate(payload, state)
+        output, preselected_fingerprint, preselected_source, preselected_inputs = \
+            _select_monitor_candidate(payload, state, args)
     else:
         payload = fetch_releases()
         candidate = select_candidate(payload, comparison_baseline(state))
@@ -361,8 +414,22 @@ def begin(args: argparse.Namespace) -> int:
             state["last_detected_version"] = version
         prior_outcome = state["candidate_outcomes"].get(version)
         try:
+            source = preselected_source or _resolve_current_source(args, version)
+            resolved_inputs = preselected_inputs or _resolve_build_inputs(args, version, source)
             fingerprint = (preselected_fingerprint if preselected_fingerprint is not None else
-                           effective_input_fingerprint(ROOT, version))
+                           effective_input_fingerprint(ROOT, version, source["chromium_revision"],
+                                                       source["angle_revision"], resolved_inputs))
+        except SourceError as exc:
+            reason = "exact-source-pins-unavailable"
+            state["records"].append({
+                "chrome_version": version, "platform": "macOS", "architecture": "x86_64",
+                "status": "SOURCE_RESOLUTION_FAILED", "reason": reason,
+                "failure_stage": "official-tag-resolution", "run_id": str(args.run_id),
+                "source_resolution_error": str(exc),
+                "detected_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            })
+            output = {"status": "ACTION_REQUIRED", "chrome_version": version,
+                      "reason": reason, "detail": str(exc)}
         except FingerprintError as exc:
             reason = "effective-input-fingerprint-unavailable"
             record = {
@@ -416,7 +483,16 @@ def begin(args: argparse.Namespace) -> int:
     if output.get("status") == "BUILD_CANDIDATE" and (output.get("reacquire") or output.get("retry_failed_version")):
         version = output["chrome_version"]
         try:
-            fingerprint = effective_input_fingerprint(ROOT, version)
+            source = _resolve_current_source(args, version)
+            resolved_inputs = _resolve_build_inputs(args, version, source)
+            fingerprint = effective_input_fingerprint(ROOT, version, source["chromium_revision"],
+                                                      source["angle_revision"], resolved_inputs)
+        except SourceError as exc:
+            record = _run_record(state, str(args.run_id), version)
+            record.update({"status": "SOURCE_RESOLUTION_FAILED", "reason": "exact-source-pins-unavailable",
+                           "failure_stage": "official-tag-resolution", "source_resolution_error": str(exc)})
+            output = {"status": "ACTION_REQUIRED", "chrome_version": version,
+                      "reason": "exact-source-pins-unavailable", "detail": str(exc)}
         except FingerprintError as exc:
             record = _run_record(state, str(args.run_id), version)
             record.update({"status": "EFFECTIVE_INPUT_FINGERPRINT_FAILED",
@@ -671,6 +747,10 @@ def main() -> int:
     p.add_argument("--run-id", required=True)
     p.add_argument("--state", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--chromium-source-output", type=Path)
+    p.add_argument("--chromium-source-checkout", type=Path)
+    p.add_argument("--build-inputs-output", type=Path)
+    p.add_argument("--workflow-revision")
     p.add_argument("--fixture", type=Path)
     p.add_argument("--github-output", type=Path)
     p.add_argument("--reacquire-version", default="")
