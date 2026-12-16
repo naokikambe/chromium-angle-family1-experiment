@@ -10,6 +10,7 @@ from typing import Any
 
 from .stable import version_key
 from .inputs import InputError, resolve_inputs
+from .chromium import REVISION_RE
 
 STATE_SCHEMA_V1 = "angle-stable-monitor-state-v1"
 STATE_SCHEMA_V2 = "angle-stable-monitor-state-v2"
@@ -23,21 +24,22 @@ ACTIVE_STATUSES = {"STABLE_RELEASE_DETECTED", "RETRY_REQUESTED", "REACQUIRE_REQU
 
 _CODE_MODULES = {"artifact.py", "chromium.py", "inputs.py"}
 _CODE_SCRIPTS = {
-    "resolve-build-inputs.py", "resolve-chromium-source.py",
     "write-angle-manifest.py", "verify-angle-artifact.py",
 }
 _COMMON_EFFECTIVE_PATHS = {
     ".gitattributes", "LICENSE", "scripts/build-and-verify-angle.sh",
     "scripts/build-angle-candidate.sh", "scripts/bootstrap-depot-tools.sh",
     "scripts/verify-artifact.sh", "scripts/verify-angle-binaries.sh",
-    "scripts/validate-angle-build-tools.sh", "scripts/resolve-build-inputs.py",
-    "scripts/resolve-chromium-source.py", "scripts/write-angle-manifest.py",
+    "scripts/validate-angle-build-tools.sh",
+    "scripts/write-angle-manifest.py",
     "scripts/verify-angle-artifact.py", "src/maintenance_angle/artifact.py",
     "src/maintenance_angle/chromium.py", "src/maintenance_angle/inputs.py",
 }
 _BUILD_WORKFLOW_STEPS = (
-    "Resolve the exact Chromium release tag and ANGLE pin",
-    "Build the two unsigned ANGLE libraries",
+    ("Detect a new fully rolled out Mac Stable release",),
+    ("Verify and record the exact Chromium release tag and ANGLE pin",
+     "Resolve the exact Chromium release tag and ANGLE pin"),
+    ("Build the two unsigned ANGLE libraries",),
 )
 
 
@@ -91,10 +93,14 @@ def _is_effective_input(path: str) -> bool:
     return False
 
 
-def effective_input_paths(root: Path, chrome_version: str) -> list[str]:
-    """Return actual build/verification files plus this version's selected inputs."""
+def effective_input_paths(root: Path, chrome_version: str, chromium_revision: str,
+                          angle_revision: str,
+                          resolved_inputs: dict[str, Any] | None = None) -> list[str]:
+    """Return actual inputs selected from the exact Chromium tag and DEPS pins."""
     if not _valid_version(chrome_version):
         raise FingerprintError("candidate version is malformed")
+    if not REVISION_RE.fullmatch(chromium_revision) or not REVISION_RE.fullmatch(angle_revision):
+        raise FingerprintError("exact Chromium and ANGLE source pins are required")
     root = root.resolve(strict=True)
     tracked = set(_tracked_paths(root))
     required = _COMMON_EFFECTIVE_PATHS
@@ -104,49 +110,59 @@ def effective_input_paths(root: Path, chrome_version: str) -> list[str]:
         raise FingerprintError("required effective build inputs are not tracked")
     catalog = root / "catalog"
     chrome_files = sorted((catalog / "chrome").glob("*.json"))
-    matches = []
+    chrome_entries = []
     for path in chrome_files:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise FingerprintError("Chrome source catalog cannot be inspected") from exc
-        if data.get("chrome_version") == chrome_version:
-            matches.append((path, data))
-    if len(matches) > 1:
+        chrome_entries.append((path, data))
+
+    exact_sources = [(path, item) for path, item in chrome_entries
+                     if item.get("chrome_version") == chrome_version]
+    if len(exact_sources) > 1:
         raise FingerprintError("Chrome source catalog selection is ambiguous")
-    chromium_revision = "0" * 40
-    if matches:
-        chrome_path, chrome = matches[0]
-        paths.add(chrome_path.relative_to(root).as_posix())
-        chromium_revision = chrome.get("chromium_revision", chromium_revision)
-        angle_revision = chrome.get("angle_revision")
-        if not isinstance(angle_revision, str):
-            raise FingerprintError("Chrome source catalog has no ANGLE pin")
+    if exact_sources:
+        paths.add(exact_sources[0][0].relative_to(root).as_posix())
     else:
-        angle_revision = ""
-        for path in sorted((catalog / "patchsets").glob("*.json")):
-            try:
-                item = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise FingerprintError("candidate patch catalog cannot be inspected") from exc
-            if item.get("candidate_for_new_angle") is True:
-                if angle_revision:
-                    raise FingerprintError("candidate patch selection is ambiguous")
-                angle_revision = item.get("angle_revision", "")
-        if not isinstance(angle_revision, str) or len(angle_revision) != 40:
-            raise FingerprintError("candidate patch has no exact ANGLE pin")
-    try:
-        resolved = resolve_inputs(catalog, chrome_version, chromium_revision,
-                                  angle_revision, "0" * 40)
-    except (InputError, OSError, json.JSONDecodeError) as exc:
-        raise FingerprintError("selected version patch and recipe cannot be resolved") from exc
-    for relative in (resolved["patch_path"],):
-        path = (root / relative).resolve(strict=True)
+        target_key = version_key(chrome_version)
+        compatible_sources = []
+        for path, item in chrome_entries:
+            if (item.get("candidate_only") is not True or
+                    not isinstance(item.get("candidate_inputs"), dict) or
+                    item.get("angle_revision") != angle_revision):
+                continue
+            source_version = item.get("chrome_version")
+            if not isinstance(source_version, str) or not _valid_version(source_version):
+                raise FingerprintError("candidate Chrome source cannot be inspected")
+            if version_key(source_version) <= target_key:
+                compatible_sources.append((path, item))
+        if compatible_sources:
+            newest_key = max(version_key(item["chrome_version"]) for _, item in compatible_sources)
+            newest = [(path, item) for path, item in compatible_sources
+                      if version_key(item["chrome_version"]) == newest_key]
+            if len(newest) != 1:
+                raise FingerprintError("candidate Chrome source mapping is ambiguous")
+            paths.add(newest[0][0].relative_to(root).as_posix())
+
+    if resolved_inputs is None:
         try:
-            path.relative_to(root)
-        except ValueError as exc:
-            raise FingerprintError("selected patch path escapes the repository") from exc
-        paths.add(path.relative_to(root).as_posix())
+            resolved = resolve_inputs(catalog, chrome_version, chromium_revision,
+                                      angle_revision, "0" * 40)
+        except (InputError, OSError, json.JSONDecodeError) as exc:
+            raise FingerprintError("selected version patch and recipe cannot be resolved") from exc
+    else:
+        resolved = resolved_inputs
+        if (resolved.get("chrome_version") != chrome_version or
+                resolved.get("chromium_revision") != chromium_revision or
+                resolved.get("angle_revision") != angle_revision):
+            raise FingerprintError("resolved build inputs do not match the exact Chromium source pins")
+    path = (root / resolved["patch_path"]).resolve(strict=True)
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise FingerprintError("selected patch path escapes the repository") from exc
+    paths.add(path.relative_to(root).as_posix())
     for directory, identifier in (("patchsets", resolved["patchset_id"]),
                                   ("recipes", resolved["recipe_id"])):
         matches_by_id = []
@@ -169,14 +185,16 @@ def effective_input_paths(root: Path, chrome_version: str) -> list[str]:
             paths.add(path.relative_to(root).as_posix())
     if resolved.get("recipe", {}).get("chrome_source"):
         source_version = resolved["recipe"]["chrome_source"]
-        source_paths = []
-        for path in chrome_files:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("chrome_version") == source_version:
-                source_paths.append(path)
+        source_paths = [path for path, data in chrome_entries
+                        if data.get("chrome_version") == source_version]
         if len(source_paths) != 1:
             raise FingerprintError("selected recipe source mapping is missing or ambiguous")
         paths.add(source_paths[0].relative_to(root).as_posix())
+    if resolved.get("patch_increment_shader_api_version"):
+        updater = "scripts/update-angle-shader-version.py"
+        if updater not in tracked:
+            raise FingerprintError("selected patch requires an unavailable shader API updater")
+        paths.add(updater)
     return sorted(paths)
 
 
@@ -213,11 +231,12 @@ def _workflow_build_plan(root: Path, revision: str | None = None) -> bytes:
     if not runner:
         raise FingerprintError("Stable build runner is missing")
     step_blocks: list[str] = []
-    for name in _BUILD_WORKFLOW_STEPS:
-        marker = f"      - name: {name}"
-        start = body.find(marker)
-        if start < 0:
+    for names in _BUILD_WORKFLOW_STEPS:
+        marker = next((f"      - name: {name}" for name in names
+                       if body.find(f"      - name: {name}") >= 0), None)
+        if marker is None:
             raise FingerprintError("Stable build workflow step is missing")
+        start = body.find(marker)
         end = re.search(r"(?m)^      - (?:name|uses):", body[start + len(marker):])
         stop = start + len(marker) + end.start() if end else len(body)
         block = body[start:stop].rstrip()
@@ -226,17 +245,22 @@ def _workflow_build_plan(root: Path, revision: str | None = None) -> bytes:
     return plan.encode("utf-8")
 
 
-def effective_input_fingerprint(root: Path, chrome_version: str) -> str:
+def effective_input_fingerprint(root: Path, chrome_version: str, chromium_revision: str,
+                                angle_revision: str,
+                                resolved_inputs: dict[str, Any] | None = None) -> str:
     """Hash the effective common build code and selected version inputs only.
 
-    Documentation, commit IDs, and patch/recipe files that this version will not
-    use are excluded. Source pins are checked separately against the exact tag.
+    Documentation and patch/recipe files that this version will not use are
+    excluded. The exact Chromium and ANGLE pins come from its release tag/DEPS.
     """
-    paths = effective_input_paths(root, chrome_version)
+    paths = effective_input_paths(root, chrome_version, chromium_revision, angle_revision,
+                                  resolved_inputs)
     root = root.resolve(strict=True)
     digest = hashlib.sha256()
     digest.update(b"angle-stable-selected-build-inputs-v3\0")
     digest.update(chrome_version.encode("ascii") + b"\0")
+    digest.update(chromium_revision.encode("ascii") + b"\0")
+    digest.update(angle_revision.encode("ascii") + b"\0")
     for relative in paths:
         path = root / relative
         if path.is_symlink() or not path.is_file():
@@ -258,7 +282,8 @@ def effective_input_fingerprint(root: Path, chrome_version: str) -> str:
 
 def effective_inputs_unchanged_since(root: Path, chrome_version: str,
                                      workflow_revision: str | None,
-                                     previous_inputs: dict[str, Any] | None = None) -> bool | None:
+                                     previous_inputs: dict[str, Any] | None = None,
+                                     current_source_pins: dict[str, str] | None = None) -> bool | None:
     """Compare recorded old inputs with today's selected build inputs only.
 
     The saved failure metadata must prove what patch, recipe, and source pins
@@ -281,27 +306,20 @@ def effective_inputs_unchanged_since(root: Path, chrome_version: str,
     if any(not re.fullmatch(r"[0-9a-f]{40}", previous_inputs[key])
            for key in ("chromium_revision", "angle_revision")):
         return None
+    if not isinstance(current_source_pins, dict) or any(
+            not isinstance(current_source_pins.get(key), str) or
+            not REVISION_RE.fullmatch(current_source_pins[key])
+            for key in ("chromium_revision", "angle_revision")):
+        return None
+    if any(previous_inputs[key] != current_source_pins[key]
+           for key in ("chromium_revision", "angle_revision")):
+        return False
+    chromium_revision = current_source_pins["chromium_revision"]
+    angle_revision = current_source_pins["angle_revision"]
     try:
         root = root.resolve(strict=True)
-        paths = effective_input_paths(root, chrome_version)
+        paths = effective_input_paths(root, chrome_version, chromium_revision, angle_revision)
         catalog = root / "catalog"
-        source_matches = []
-        for path in sorted((catalog / "chrome").glob("*.json")):
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("chrome_version") == chrome_version:
-                source_matches.append(data)
-        if len(source_matches) > 1:
-            return None
-        if source_matches:
-            source = source_matches[0]
-            if (source.get("chromium_revision") != previous_inputs["chromium_revision"] or
-                    source.get("angle_revision") != previous_inputs["angle_revision"]):
-                return False
-            chromium_revision = source["chromium_revision"]
-            angle_revision = source["angle_revision"]
-        else:
-            chromium_revision = previous_inputs["chromium_revision"]
-            angle_revision = previous_inputs["angle_revision"]
         resolved = resolve_inputs(catalog, chrome_version, chromium_revision,
                                   angle_revision, workflow_revision)
         current_inputs = {

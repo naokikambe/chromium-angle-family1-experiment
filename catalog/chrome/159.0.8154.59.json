@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "chrome_source",
+  "chrome_version": "159.0.8154.59",
+  "chromium_revision": "feb46ee808abee961e9321277b70b55697d3f8ad",
+  "angle_revision": "2ec7b6db14f29fe82a4e69f8037811717b9cd92f",
+  "candidate_only": true,
+  "candidate_inputs": {
+    "patchset_id": "metal-family1-159-v1",
+    "recipe_id": "macos-x64-metal-159-v1"
+  }
+}

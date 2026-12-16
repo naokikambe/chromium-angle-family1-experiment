@@ -288,16 +288,23 @@ class GitHubStateTests(unittest.TestCase):
 
         builder = _fixture_opener_builder(requests, respond)
         client = GitHubActionsArtifacts("owner/repo", token="fixture-token")
+        source = {"chrome_version": version,
+                  "chromium_revision": "b8c2be851f62f6a394ec57955d7f31335d7cb6d4",
+                  "angle_revision": "1f6526a566c27c7c33aa73a78517450a4a2a1714"}
         with tempfile.TemporaryDirectory(prefix="retry-state-fixture-") as folder, \
                 patch.object(client, "artifacts", return_value=[artifact]), \
                 patch.object(client, "workflow_runs", return_value=runs), \
                 patch.object(github_artifacts, "build_opener", side_effect=builder), \
-                patch.object(monitor, "GitHubActionsArtifacts", return_value=client):
+                patch.object(monitor, "GitHubActionsArtifacts", return_value=client), \
+                patch.object(monitor, "fetch_chromium_tag_source", return_value=source):
             root = Path(folder)
             args = type("Args", (), {
                 "repository": "owner/repo", "run_id": "44700000000",
                 "state": root / "state.json", "output": root / "candidate.json",
                 "fixture": None, "github_output": None, "reacquire_version": "",
+                "chromium_source_output": root / "chromium-inputs.json",
+                "chromium_source_checkout": root / "chromium-source",
+                "build_inputs_output": root / "build-inputs.json", "workflow_revision": "0" * 40,
                 "retry_failed_version": version, "confirm_unpinned_retry": False,
                 "operation": "retry_failed_version", "last_processed_version": "", "reason": "",
             })()

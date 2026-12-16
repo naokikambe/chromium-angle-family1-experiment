@@ -84,6 +84,13 @@ def validate_catalog(root: Path) -> None:
         if candidate_only:
             require("baseline_inputs" not in item,
                     f"candidate-only Chrome {version} must not have fixed baseline inputs")
+            candidate_inputs = item.get("candidate_inputs")
+            if candidate_inputs is not None:
+                require(isinstance(candidate_inputs, dict) and
+                        set(candidate_inputs) == {"patchset_id", "recipe_id"} and
+                        all(isinstance(candidate_inputs[key], str) and candidate_inputs[key]
+                            for key in ("patchset_id", "recipe_id")),
+                        f"candidate-only Chrome {version} has malformed patch/recipe inputs")
             continue
         binding = item.get("baseline_inputs")
         require(isinstance(binding, dict) and set(binding) == BASELINE_FIELDS,
@@ -104,6 +111,11 @@ def validate_catalog(root: Path) -> None:
     for item in patches:
         require(item.get("kind") == "patchset", "invalid patchset kind")
         require(item.get("angle_revision") in angle_by_revision, "patchset references unsupported ANGLE revision")
+        increment_shader_api_version = item.get("increment_shader_api_version", False)
+        require(type(increment_shader_api_version) is bool,
+                "patchset has a malformed shader API version update setting")
+        require(not (increment_shader_api_version and "patched_shader_api_version" in item),
+                "patchset duplicates its dynamic shader API version update")
         if "patched_shader_api_version" in item:
             source_version = angle_by_revision[item["angle_revision"]].get("shader_api_version")
             patched_version = item.get("patched_shader_api_version")
@@ -132,6 +144,12 @@ def validate_catalog(root: Path) -> None:
             patch_text = patch_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise CatalogError("patch file is not UTF-8 text") from exc
+        if increment_shader_api_version:
+            source_version = angle_by_revision[item["angle_revision"]].get("shader_api_version")
+            require(type(source_version) is int and source_version > 0,
+                    "dynamic shader API version update requires a mapped integer source version")
+            require(not re.search(r"(?m)^[+-][ \t]*#[ \t]*define[ \t]+ANGLE_SH_VERSION\b", patch_text),
+                    "dynamic shader API version update overlaps a compatibility patch definition")
         diff_paths = []
         for line in patch_text.splitlines():
             if line.startswith("diff --git "):
@@ -173,6 +191,19 @@ def validate_catalog(root: Path) -> None:
     default_source = chrome_by_version[default_recipe["chrome_source"]]
     require(default_source.get("candidate_only") is True,
             "candidate default recipe must reference a separate candidate-only source mapping")
+    for item in chrome:
+        if item.get("candidate_only") is not True or "candidate_inputs" not in item:
+            continue
+        binding = item["candidate_inputs"]
+        patch = patch_by_id.get(binding["patchset_id"])
+        recipe = recipe_by_id.get(binding["recipe_id"])
+        require(patch is not None, f"Chrome {item['chrome_version']} candidate patchset is missing")
+        require(recipe is not None, f"Chrome {item['chrome_version']} candidate recipe is missing")
+        require(patch.get("angle_revision") == item["angle_revision"] and
+                recipe.get("chrome_source") == item["chrome_version"] and
+                recipe.get("angle_revision") == item["angle_revision"] and
+                recipe.get("patchset") == patch["id"],
+                f"Chrome {item['chrome_version']} candidate source/patch/recipe mapping disagrees")
     for item in chrome:
         if item.get("candidate_only") is True:
             continue

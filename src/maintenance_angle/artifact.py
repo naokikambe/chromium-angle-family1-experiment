@@ -45,7 +45,8 @@ def load_manifest(directory: Path) -> dict[str, Any]:
 
 def verify_manifest(directory: Path, *, expected_version: str | None = None,
                     expected_architecture: str = "x86_64",
-                    expected_build_key: str | None = None) -> dict[str, Any]:
+                    expected_build_key: str | None = None,
+                    pr_validation: bool = False) -> dict[str, Any]:
     manifest = load_manifest(directory)
     checksum_path = directory / "ANGLE_ARTIFACT_MANIFEST.sha256"
     if checksum_path.is_symlink() or not checksum_path.is_file():
@@ -58,6 +59,12 @@ def verify_manifest(directory: Path, *, expected_version: str | None = None,
         raise ArtifactError("unsupported ANGLE artifact schema")
     if manifest.get("status") != "CI_BUILD_SUCCEEDED":
         raise ArtifactError("artifact is not marked as a successful CI build")
+    if pr_validation:
+        if (manifest.get("artifact_role") != "pr-validation"
+                or manifest.get("stable_indexed") is not False):
+            raise ArtifactError("artifact is not explicitly marked as PR-only")
+    elif "artifact_role" in manifest or "stable_indexed" in manifest:
+        raise ArtifactError("PR-only artifact cannot be used as a formal Stable artifact")
     if manifest.get("platform") != "macOS" or manifest.get("architecture") != expected_architecture:
         raise ArtifactError("artifact platform or architecture does not match")
     version = manifest.get("chrome_version")
@@ -141,7 +148,8 @@ def verify_manifest(directory: Path, *, expected_version: str | None = None,
         raise ArtifactError("artifact ANGLE revision file does not match manifest")
     if not re.fullmatch(r"[0-9]+\.[0-9]+", manifest["deployment_target"]):
         raise ArtifactError("artifact deployment target is malformed")
-    expected_name = f"angle-macos-x86_64-chrome-{version}-run-{run_id}"
+    prefix = "pr-validation-angle" if pr_validation else "angle"
+    expected_name = f"{prefix}-macos-x86_64-chrome-{version}-run-{run_id}"
     if manifest.get("artifact_name") != expected_name:
         raise ArtifactError("artifact name does not identify its version and run")
     license_path = directory / "LICENSE"

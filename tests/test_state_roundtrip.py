@@ -36,8 +36,14 @@ class StateArtifactRoundTripTests(unittest.TestCase):
             candidate_path = root / "candidate.json"
             first_args = type("Args", (), {"repository": "owner/repo", "run_id": "10",
                 "state": state_path, "output": candidate_path, "fixture": releases,
+                "chromium_source_output": root / "chromium-inputs.json",
+                "chromium_source_checkout": root / "chromium-source",
+                "build_inputs_output": root / "build-inputs.json", "workflow_revision": "0" * 40,
                 "github_output": None, "reacquire_version": ""})()
-            with patch.object(monitor, "GitHubActionsArtifacts", FirstRunClient):
+            source = {"chrome_version": "157.0.300.2", "chromium_revision": "a" * 40,
+                      "angle_revision": "2ec7b6db14f29fe82a4e69f8037811717b9cd92f"}
+            with patch.object(monitor, "GitHubActionsArtifacts", FirstRunClient), \
+                    patch.object(monitor, "fetch_chromium_tag_source", return_value=source):
                 monitor.begin(first_args)
             written = json.loads(state_path.read_text())
             self.assertEqual(written["last_detected_version"], "157.0.300.2")
@@ -76,7 +82,10 @@ class StateArtifactRoundTripTests(unittest.TestCase):
 
             second_args = type("Args", (), {"repository": "owner/repo", "run_id": "11",
                 "state": root / "next-state.json", "output": root / "next-candidate.json",
-                "fixture": releases, "github_output": None, "reacquire_version": ""})()
+                "fixture": releases, "github_output": None, "reacquire_version": "",
+                "chromium_source_output": root / "next-chromium-inputs.json",
+                "chromium_source_checkout": root / "next-chromium-source",
+                "build_inputs_output": root / "next-build-inputs.json", "workflow_revision": "0" * 40})()
             with patch.object(monitor, "GitHubActionsArtifacts", NextRunClient):
                 monitor.begin(second_args)
             next_state = json.loads(second_args.state.read_text())
@@ -113,6 +122,8 @@ class StateArtifactRoundTripTests(unittest.TestCase):
             release_fixture = root / "releases.json"
             release_fixture.write_text(json.dumps({"releases": [{"version": INTERRUPTED_VERSION, "fraction": 1.0,
                                                                   "serving": {"startTime": "now"}}]}))
+            source = {"chrome_version": INTERRUPTED_VERSION, "chromium_revision": "a" * 40,
+                      "angle_revision": "b" * 40}
 
             class NextRunClient:
                 def __init__(self, repository):
@@ -123,8 +134,12 @@ class StateArtifactRoundTripTests(unittest.TestCase):
 
             args = type("Args", (), {"repository": "owner/repo", "run_id": "21",
                 "state": root / "next-state.json", "output": root / "candidate.json",
-                "fixture": release_fixture, "github_output": None, "reacquire_version": ""})()
+                "fixture": release_fixture, "github_output": None, "reacquire_version": "",
+                "chromium_source_output": root / "next-chromium-inputs.json",
+                "chromium_source_checkout": root / "next-chromium-source",
+                "build_inputs_output": root / "next-build-inputs.json", "workflow_revision": "0" * 40})()
             with patch.object(monitor, "GitHubActionsArtifacts", NextRunClient), \
+                    patch.object(monitor, "fetch_chromium_tag_source", return_value=source), \
                     patch.object(monitor, "effective_input_fingerprint", return_value="f" * 64):
                 monitor.begin(args)
             next_state = json.loads(args.state.read_text())

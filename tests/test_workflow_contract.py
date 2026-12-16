@@ -65,6 +65,8 @@ class WorkflowContractTests(unittest.TestCase):
             ("CANDIDATE_FILE", "stable-candidate.json"),
             ("STATE_FILE", "stable-monitor-state.json"),
             ("INPUTS_FILE", "build-inputs.json"),
+            ("CHROMIUM_INPUTS_FILE", "chromium-inputs.json"),
+            ("CHROMIUM_SOURCE_DIR", "chromium-source"),
             ("ARTIFACT_DIR", "angle-candidate"),
             ("FAILURE_STAGE_FILE", "angle-failure-stage"),
         ):
@@ -86,7 +88,13 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("if: github.ref == 'refs/heads/main'", text)
         self.assertEqual(text.count("retention-days: 90"), 5)
         self.assertIn("--run-id \"$GITHUB_RUN_ID\"", text)
-        self.assertIn("scripts/resolve-chromium-source.py", text)
+        self.assertIn("--chromium-source-output \"$CHROMIUM_INPUTS_FILE\"", text)
+        self.assertIn("--chromium-source-checkout \"$CHROMIUM_SOURCE_DIR\"", text)
+        self.assertIn("--build-inputs-output \"$INPUTS_FILE\"", text)
+        self.assertIn("--workflow-revision \"$GITHUB_SHA\"", text)
+        self.assertIn("python3 scripts/angle-monitor.py record-source", text)
+        self.assertNotIn("git fetch --depth=1 origin", text)
+        self.assertNotIn("python3 scripts/resolve-build-inputs.py", text)
         self.assertIn("scripts/build-and-verify-angle.sh", text)
         self.assertIn("stable-monitor-checkpoint-${{ github.run_id }}", text)
         self.assertIn("fetch-depth: 0", text)
@@ -119,7 +127,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("needs: synthetic-validation", text)
         self.assertIn("fail-fast: false", text)
         self.assertIn("max-parallel: 2", text)
-        self.assertIn("'156.0.8078.48', '158.0.8127.37'", text)
+        self.assertIn("'156.0.8078.48', '158.0.8127.37', '159.0.8154.59'", text)
+        self.assertIn("pr-validation-angle-macos-x86_64-chrome-%s-run-%s", text)
         self.assertIn("scripts/prepare-pr-angle-inputs.py", text)
         self.assertIn("scripts/build-and-verify-angle.sh", text)
         self.assertIn("retention-days: 7", text)
@@ -139,6 +148,8 @@ class WorkflowContractTests(unittest.TestCase):
                      "write-angle-manifest.py", "verify-angle-artifact.py"):
             self.assertIn(name, shared)
         self.assertIn('--build-key "$build_key"', shared)
+        builder = (ROOT / "scripts/build-angle-candidate.sh").read_text(encoding="utf-8")
+        self.assertIn("update-angle-shader-version.py", builder)
 
     def test_common_build_bootstraps_and_uses_the_pinned_depot_tools(self):
         text = (ROOT / "scripts/build-angle-candidate.sh").read_text(encoding="utf-8")

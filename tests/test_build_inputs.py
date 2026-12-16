@@ -22,6 +22,11 @@ ANGLE_158 = "1f6526a566c27c7c33aa73a78517450a4a2a1714"
 PATCHSET_158 = "metal-family1-158-v1"
 RECIPE_158 = "macos-x64-metal-158-v1"
 PATCH_SHA_158 = "5a3956dbc6428cc6afe610b09a99d4eeaadedb6b8ac396e8e6ccd670a2983def"
+CHROME_159 = "159.0.8154.59"
+CHROMIUM_159 = "feb46ee808abee961e9321277b70b55697d3f8ad"
+ANGLE_159 = "2ec7b6db14f29fe82a4e69f8037811717b9cd92f"
+PATCHSET_159 = "metal-family1-159-v1"
+RECIPE_159 = "macos-x64-metal-159-v1"
 
 
 class BuildInputTests(unittest.TestCase):
@@ -154,6 +159,27 @@ class BuildInputTests(unittest.TestCase):
             resolve_inputs(ROOT / "catalog", CHROME_158, "a" * 40, ANGLE_158, WORKFLOW)
         with self.assertRaisesRegex(InputError, "candidate Chrome source mapping disagrees"):
             resolve_inputs(ROOT / "catalog", CHROME_158, CHROMIUM_158, "e" * 40, WORKFLOW)
+
+    def test_unlisted_newer_chrome_version_reuses_matching_angle_candidate_inputs(self):
+        result = resolve_inputs(ROOT / "catalog", "159.0.8154.60", CHROMIUM_159,
+                                ANGLE_159, WORKFLOW)
+        self.assertEqual(result["patch_candidate_status"], "unlisted-revision-candidate")
+        self.assertEqual(result["selection_mode"], "new-revision-candidate")
+        self.assertEqual(result["patchset_id"], PATCHSET_159)
+        self.assertEqual(result["recipe_id"], RECIPE_159)
+        self.assertTrue(result["patch_increment_shader_api_version"])
+
+        fixed_158 = resolve_inputs(ROOT / "catalog", CHROME_158, CHROMIUM_158,
+                                   ANGLE_158, WORKFLOW)
+        self.assertEqual(fixed_158["patchset_id"], PATCHSET_158)
+        self.assertEqual(fixed_158["recipe_id"], RECIPE_158)
+        self.assertFalse(fixed_158["patch_increment_shader_api_version"])
+
+        unlisted_158 = resolve_inputs(ROOT / "catalog", "158.0.8127.38", CHROMIUM_158,
+                                      ANGLE_158, WORKFLOW)
+        self.assertEqual(unlisted_158["patchset_id"], PATCHSET_158)
+        self.assertEqual(unlisted_158["recipe_id"], RECIPE_158)
+        self.assertFalse(unlisted_158["patch_increment_shader_api_version"])
 
     def test_unknown_chrome_and_angle_use_explicit_candidate_defaults(self):
         result = resolve_inputs(ROOT / "catalog", "157.0.300.2", "a" * 40, "b" * 40, "c" * 40)

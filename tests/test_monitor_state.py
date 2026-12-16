@@ -1,17 +1,21 @@
 import copy
+import hashlib
 import importlib.util
 import io
 import json
+import shutil
+import subprocess
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 import zipfile
 
 from src.maintenance_angle.local import LocalError, fetch_artifact, find_index_record
 from src.maintenance_angle.artifact import sha256
 from src.maintenance_angle.github_artifacts import GitHubActionsArtifacts
+from src.maintenance_angle import monitor_policy
 from src.maintenance_angle.monitor_policy import confirm_final_state, normalize_state, update_outcome
 from src.maintenance_angle.inputs import resolve_inputs
 from tests.test_artifact_handling import make_artifact
@@ -23,6 +27,10 @@ monitor = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(monitor)
 RECOVERED_VERSION = ".".join(("158", "0", "1", "2"))
 OLDER_VERSION = ".".join(("155", "0", "1", "1"))
+SOURCE_158 = {"chromium_revision": "b8c2be851f62f6a394ec57955d7f31335d7cb6d4",
+              "angle_revision": "1f6526a566c27c7c33aa73a78517450a4a2a1714"}
+SOURCE_159 = {"chromium_revision": "feb46ee808abee961e9321277b70b55697d3f8ad",
+              "angle_revision": "2ec7b6db14f29fe82a4e69f8037811717b9cd92f"}
 
 
 class FakeClient:
@@ -59,13 +67,25 @@ class MonitorStateTests(unittest.TestCase):
         self.client_patch = patch.object(monitor, "GitHubActionsArtifacts", FakeClient)
         self.client_patch.start()
         self.addCleanup(self.client_patch.stop)
+        self.source_patch = patch.object(monitor, "fetch_chromium_tag_source", side_effect=self._source_for_version)
+        self.source_patch.start()
+        self.addCleanup(self.source_patch.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    @staticmethod
+    def _source_for_version(version, checkout):
+        pins = SOURCE_158 if version == "158.0.8127.37" else SOURCE_159
+        return {"chrome_version": version, **pins}
+
     def args(self, **values):
         defaults = {"repository": "owner/repo", "run_id": "100", "state": self.root / "state.json",
                     "output": self.root / "candidate.json", "fixture": None, "github_output": None,
+                    "chromium_source_output": self.root / "chromium-inputs.json",
+                    "chromium_source_checkout": self.root / "chromium-source",
+                    "build_inputs_output": self.root / "build-inputs.json",
+                    "workflow_revision": "0" * 40,
                     "reacquire_version": "", "retry_failed_version": "", "confirm_unpinned_retry": False,
                     "operation": "monitor", "last_processed_version": "", "reason": ""}
         defaults.update(values)
@@ -92,6 +112,25 @@ class MonitorStateTests(unittest.TestCase):
             for version, fraction in releases
         ]}))
         return fixture
+
+    def _effective_input_tree(self, root: Path) -> str:
+        names = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z"]).split(b"\0")
+        tracked = [name.decode() for name in names if name]
+        selected = [path for path in tracked if (
+            path in {".gitattributes", "LICENSE", ".github/workflows/watch-chrome-stable.yml"} or
+            path.startswith(("catalog/", "patches/", "licenses/", "tests/angle-policy/")) or
+            monitor_policy._is_effective_input(path)
+        )]
+        for relative in selected:
+            source, target = ROOT / relative, root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "Synthetic Test"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "synthetic@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "selected build inputs"], check=True)
+        return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
 
     def test_latest_eligible_unattempted_stable_is_selected(self):
         FakeClient.state = self._state("158.0.1000.2")
@@ -141,7 +180,8 @@ class MonitorStateTests(unittest.TestCase):
         self.assertEqual(candidate["status"], "ACTION_REQUIRED")
         self.assertEqual(candidate["chrome_version"], version)
         self.assertEqual(candidate["reason"], "prior-effective-inputs-not-comparable")
-        fingerprint.assert_called_once_with(monitor.ROOT, version)
+        fingerprint.assert_called_once_with(monitor.ROOT, version, SOURCE_159["chromium_revision"],
+                                            SOURCE_159["angle_revision"], ANY)
         compare.assert_called_once()
         self.assertNotIn(fallback, json.loads(args.state.read_text())["candidate_outcomes"])
 
@@ -171,11 +211,134 @@ class MonitorStateTests(unittest.TestCase):
         self.assertEqual(candidate["status"], "ACTION_REQUIRED")
         self.assertEqual(candidate["chrome_version"], held)
         self.assertEqual(candidate["reason"], "same-effective-inputs-already-failed")
-        fingerprint.assert_called_once_with(monitor.ROOT, held)
+        fingerprint.assert_called_once_with(monitor.ROOT, held, SOURCE_159["chromium_revision"],
+                                            SOURCE_159["angle_revision"], ANY)
         self.assertEqual(state["candidate_outcomes"][held]["auto_retry_suppression_reason"],
                          "same-effective-inputs-already-failed")
         self.assertNotIn(fallback, state["candidate_outcomes"])
         self.assertFalse(any(record.get("chrome_version") == fallback for record in state["records"]))
+
+    def test_saved_159_failure_retries_only_after_effective_inputs_change(self):
+        fixture_path = ROOT / "tests/fixtures/159-stable-failed-state.json"
+        saved = json.loads(fixture_path.read_text(encoding="utf-8"))
+        version = "159.0.8154.59"
+        prior = saved["candidate_outcomes"][version]
+        self.assertEqual(prior["effective_fingerprint"],
+                         "f733eca467d5ffce772c2293155e0ae17e8b2d19d8285bb3b39eea6f74283736")
+        releases = self._release_fixture(("159.0.8154.59", 1.0), ("159.0.8154.60", 0.4))
+
+        FakeClient.state = copy.deepcopy(saved)
+        held_args = self.args(run_id="synthetic-before-fix", fixture=releases)
+        with patch.object(monitor, "effective_input_fingerprint",
+                          return_value=prior["effective_fingerprint"]):
+            monitor.begin(held_args)
+        held = json.loads(held_args.output.read_text(encoding="utf-8"))
+        self.assertEqual(held["status"], "ACTION_REQUIRED")
+        self.assertEqual(held["chrome_version"], version)
+        self.assertEqual(held["reason"], "same-effective-inputs-already-failed")
+
+        current = monitor_policy.effective_input_fingerprint(
+            ROOT, version, SOURCE_159["chromium_revision"], SOURCE_159["angle_revision"])
+        self.assertNotEqual(current, prior["effective_fingerprint"])
+        effective_paths = monitor_policy.effective_input_paths(
+            ROOT, version, SOURCE_159["chromium_revision"], SOURCE_159["angle_revision"])
+        self.assertIn("scripts/update-angle-shader-version.py", effective_paths)
+        self.assertIn("patches/metal-family1-159-v1/runtime.patch", effective_paths)
+        FakeClient.state = copy.deepcopy(saved)
+        retry_args = self.args(run_id="synthetic-after-fix", fixture=releases)
+        with patch.object(monitor, "effective_input_fingerprint", return_value=current):
+            monitor.begin(retry_args)
+        retried = json.loads(retry_args.output.read_text(encoding="utf-8"))
+        self.assertEqual(retried["status"], "BUILD_CANDIDATE")
+        self.assertEqual(retried["chrome_version"], version)
+        self.assertEqual(retried["effective_fingerprint"], current)
+
+    def test_unlisted_158_fallback_failure_retries_only_after_selected_input_changes(self):
+        version = "159.0.8154.60"
+        pins = {"chromium_revision": SOURCE_159["chromium_revision"],
+                "angle_revision": SOURCE_158["angle_revision"]}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workflow_revision = self._effective_input_tree(root)
+            with patch.object(monitor, "ROOT", root):
+                resolved = resolve_inputs(root / "catalog", version, pins["chromium_revision"],
+                                          pins["angle_revision"], workflow_revision)
+                original_fingerprint = monitor_policy.effective_input_fingerprint(
+                    root, version, pins["chromium_revision"], pins["angle_revision"])
+                prior = {
+                    "status": "CI_BUILD_FAILED", "run_id": "saved-158-fallback-failure",
+                    "effective_fingerprint": original_fingerprint,
+                    "attempted_fingerprints": [original_fingerprint],
+                    "workflow_revision": workflow_revision,
+                    "patchset_id": resolved["patchset_id"], "patch_sha256": resolved["patch_sha256"],
+                    "recipe_id": resolved["recipe_id"], "recipe_sha256": resolved["recipe_sha256"],
+                    "selection_mode": resolved["selection_mode"], **pins,
+                    "source_pins": pins,
+                }
+                fixture = self._release_fixture(("159.0.8154.59", 1.0), (version, 1.0))
+                FakeClient.state = self._state("159.0.8154.59", failures={version: prior})
+                same_input_args = self.args(run_id="same-actual-inputs", fixture=fixture,
+                                            state=root / "same-state.json",
+                                            output=root / "same-candidate.json",
+                                            chromium_source_output=root / "same-source.json",
+                                            chromium_source_checkout=root / "same-checkout",
+                                            build_inputs_output=root / "same-build-inputs.json",
+                                            workflow_revision=workflow_revision)
+                with patch.object(monitor, "fetch_chromium_tag_source",
+                                  return_value={"chrome_version": version, **pins}):
+                    monitor.begin(same_input_args)
+                same_input = json.loads(same_input_args.output.read_text())
+                self.assertEqual(same_input["status"], "ACTION_REQUIRED")
+                self.assertEqual(same_input["reason"], "same-effective-inputs-already-failed")
+                self.assertEqual(same_input["effective_fingerprint"], original_fingerprint)
+                shared_inputs = json.loads((root / "same-build-inputs.json").read_text())
+                self.assertEqual(shared_inputs["patchset_id"], "metal-family1-158-v1")
+                self.assertEqual(shared_inputs["angle_revision"], pins["angle_revision"])
+
+                selected_patch = root / resolved["patch_path"]
+                selected_patch.write_text(selected_patch.read_text() + "\n# selected 158 fallback fixed\n")
+                patch_catalog = root / "catalog/patchsets/metal-family1-158-v1.json"
+                patch_data = json.loads(patch_catalog.read_text())
+                patch_data["patch_sha256"] = hashlib.sha256(selected_patch.read_bytes()).hexdigest()
+                patch_catalog.write_text(json.dumps(patch_data, sort_keys=True) + "\n")
+                subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(root), "commit", "-qm", "fix selected 158 fallback"], check=True)
+                fixed_fingerprint = monitor_policy.effective_input_fingerprint(
+                    root, version, pins["chromium_revision"], pins["angle_revision"])
+                self.assertNotEqual(original_fingerprint, fixed_fingerprint)
+
+                FakeClient.state = self._state("159.0.8154.59", failures={version: prior})
+                retry_args = self.args(run_id="selected-input-fixed", fixture=fixture,
+                                       state=root / "retry-state.json",
+                                       output=root / "retry-candidate.json",
+                                       chromium_source_output=root / "retry-source.json",
+                                       chromium_source_checkout=root / "retry-checkout",
+                                       build_inputs_output=root / "retry-build-inputs.json",
+                                       workflow_revision=workflow_revision)
+                with patch.object(monitor, "fetch_chromium_tag_source",
+                                  return_value={"chrome_version": version, **pins}):
+                    monitor.begin(retry_args)
+                retried = json.loads(retry_args.output.read_text())
+                self.assertEqual(retried["status"], "BUILD_CANDIDATE")
+                self.assertEqual(retried["chrome_version"], version)
+                self.assertEqual(retried["effective_fingerprint"], fixed_fingerprint)
+                shared_inputs = json.loads((root / "retry-build-inputs.json").read_text())
+                self.assertEqual(shared_inputs["patchset_id"], "metal-family1-158-v1")
+                self.assertEqual(shared_inputs["patch_sha256"], hashlib.sha256(selected_patch.read_bytes()).hexdigest())
+
+    def test_newer_eligible_release_precedes_saved_159_failure(self):
+        saved = json.loads((ROOT / "tests/fixtures/159-stable-failed-state.json").read_text(encoding="utf-8"))
+        FakeClient.state = copy.deepcopy(saved)
+        fixture = self._release_fixture(("159.0.8154.59", 1.0), ("159.0.8154.60", 1.0))
+        args = self.args(run_id="synthetic-newer-stable", fixture=fixture)
+        with patch.object(monitor, "effective_input_fingerprint", return_value="a" * 64):
+            monitor.begin(args)
+        selected = json.loads(args.output.read_text(encoding="utf-8"))
+        self.assertEqual(selected["status"], "BUILD_CANDIDATE")
+        self.assertEqual(selected["chrome_version"], "159.0.8154.60")
+        updated_state = json.loads(args.state.read_text())
+        self.assertEqual(updated_state["candidate_outcomes"]["159.0.8154.59"],
+                         saved["candidate_outcomes"]["159.0.8154.59"])
 
     def test_new_candidate_persists_detection_and_exact_version(self):
         fixture = self.root / "releases.json"
@@ -207,7 +370,8 @@ class MonitorStateTests(unittest.TestCase):
         candidate = json.loads(unavailable.output.read_text())
         self.assertEqual(candidate["status"], "ACTION_REQUIRED")
         self.assertEqual(candidate["chrome_version"], latest)
-        fingerprint.assert_called_once_with(monitor.ROOT, latest)
+        fingerprint.assert_called_once_with(monitor.ROOT, latest, SOURCE_159["chromium_revision"],
+                                            SOURCE_159["angle_revision"], ANY)
         self.assertEqual(state["candidate_outcomes"][latest]["status"], "FINGERPRINT_UNAVAILABLE")
         self.assertNotIn(fallback, state["candidate_outcomes"])
 

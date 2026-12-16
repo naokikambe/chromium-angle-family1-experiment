@@ -12,6 +12,11 @@ from src.maintenance_angle.inputs import resolve_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "158.0.8127.37"
+UNLISTED_159 = "159.0.8154.60"
+CHROMIUM_158 = "b8c2be851f62f6a394ec57955d7f31335d7cb6d4"
+ANGLE_158 = "1f6526a566c27c7c33aa73a78517450a4a2a1714"
+CHROMIUM_159 = "feb46ee808abee961e9321277b70b55697d3f8ad"
+ANGLE_159 = "2ec7b6db14f29fe82a4e69f8037811717b9cd92f"
 
 
 class EffectiveFingerprintTests(unittest.TestCase):
@@ -20,6 +25,7 @@ class EffectiveFingerprintTests(unittest.TestCase):
         tracked = [name.decode() for name in names if name]
         selected = [path for path in tracked if (
             path in {".gitattributes", "LICENSE", ".github/workflows/watch-chrome-stable.yml"} or
+            path == "scripts/update-angle-shader-version.py" or
             path.startswith(("catalog/", "patches/", "licenses/", "tests/angle-policy/")) or
             monitor_policy._is_effective_input(path)
         )]
@@ -34,11 +40,11 @@ class EffectiveFingerprintTests(unittest.TestCase):
             root = Path(temp)
             tracked = self.make_tree(root)
             with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
-                initial = monitor_policy.effective_input_fingerprint(root, VERSION)
+                initial = monitor_policy.effective_input_fingerprint(root, VERSION, CHROMIUM_158, ANGLE_158)
 
                 (root / "README.md").write_text("documentation-only change")
                 (root / "catalog/README.md").write_text("catalog prose only")
-                after_docs = monitor_policy.effective_input_fingerprint(root, VERSION)
+                after_docs = monitor_policy.effective_input_fingerprint(root, VERSION, CHROMIUM_158, ANGLE_158)
 
                 other_recipe = root / "catalog/recipes/macos-x64-metal-v1.json"
                 recipe_data = json.loads(other_recipe.read_text())
@@ -46,13 +52,13 @@ class EffectiveFingerprintTests(unittest.TestCase):
                 other_recipe.write_text(json.dumps(recipe_data))
                 other_patch = root / "patches/metal-family1-v1/runtime.patch"
                 other_patch.write_text(other_patch.read_text() + "\n# unrelated baseline patch change\n")
-                after_other_version = monitor_policy.effective_input_fingerprint(root, VERSION)
+                after_other_version = monitor_policy.effective_input_fingerprint(root, VERSION, CHROMIUM_158, ANGLE_158)
 
                 selected_recipe = root / "catalog/recipes/macos-x64-metal-158-v1.json"
                 recipe_data = json.loads(selected_recipe.read_text())
                 recipe_data["gn_args"]["symbol_level"] = 1
                 selected_recipe.write_text(json.dumps(recipe_data))
-                after_selected_recipe = monitor_policy.effective_input_fingerprint(root, VERSION)
+                after_selected_recipe = monitor_policy.effective_input_fingerprint(root, VERSION, CHROMIUM_158, ANGLE_158)
 
                 patch_catalog = root / "catalog/patchsets/metal-family1-158-v1.json"
                 patch_data = json.loads(patch_catalog.read_text())
@@ -61,15 +67,15 @@ class EffectiveFingerprintTests(unittest.TestCase):
                 import hashlib
                 patch_data["patch_sha256"] = hashlib.sha256(patch_path.read_bytes()).hexdigest()
                 patch_catalog.write_text(json.dumps(patch_data))
-                after_selected_patch = monitor_policy.effective_input_fingerprint(root, VERSION)
+                after_selected_patch = monitor_policy.effective_input_fingerprint(root, VERSION, CHROMIUM_158, ANGLE_158)
 
                 bootstrap = root / "scripts/bootstrap-depot-tools.sh"
                 bootstrap.write_text(bootstrap.read_text() + "\n# dependency initialization changed\n")
-                after_dependency_init = monitor_policy.effective_input_fingerprint(root, VERSION)
+                after_dependency_init = monitor_policy.effective_input_fingerprint(root, VERSION, CHROMIUM_158, ANGLE_158)
 
                 build_script = root / "scripts/build-angle-candidate.sh"
                 build_script.write_text(build_script.read_text() + "\n# build behavior changed\n")
-                after_build_code = monitor_policy.effective_input_fingerprint(root, VERSION)
+                after_build_code = monitor_policy.effective_input_fingerprint(root, VERSION, CHROMIUM_158, ANGLE_158)
 
             self.assertEqual(initial, after_docs)
             self.assertEqual(initial, after_other_version)
@@ -86,7 +92,93 @@ class EffectiveFingerprintTests(unittest.TestCase):
             (root / tracked[0]).write_text("stub")
             with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
                 with self.assertRaises(monitor_policy.FingerprintError):
-                    monitor_policy.effective_input_fingerprint(root, VERSION)
+                    monitor_policy.effective_input_fingerprint(root, VERSION, CHROMIUM_158, ANGLE_158)
+
+    def test_159_fingerprint_covers_its_patch_and_shader_version_processor(self):
+        version = "159.0.8154.59"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tracked = self.make_tree(root)
+            with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
+                paths = monitor_policy.effective_input_paths(root, version, CHROMIUM_159, ANGLE_159)
+                initial = monitor_policy.effective_input_fingerprint(root, version, CHROMIUM_159, ANGLE_159)
+                self.assertIn("scripts/update-angle-shader-version.py", paths)
+                self.assertNotIn("scripts/prepare-pr-angle-inputs.py", paths)
+                self.assertIn("patches/metal-family1-159-v1/runtime.patch", paths)
+                pr_helper = root / "scripts/prepare-pr-angle-inputs.py"
+                pr_helper.write_text("# PR-only preparation behavior changed\n")
+                after_pr_helper = monitor_policy.effective_input_fingerprint(root, version, CHROMIUM_159, ANGLE_159)
+                self.assertEqual(initial, after_pr_helper)
+
+                updater = root / "scripts/update-angle-shader-version.py"
+                updater.write_text(updater.read_text() + "\n# effective build behavior changed\n")
+                after_updater = monitor_policy.effective_input_fingerprint(root, version, CHROMIUM_159, ANGLE_159)
+                self.assertNotEqual(after_pr_helper, after_updater)
+
+                patch_path = root / "patches/metal-family1-159-v1/runtime.patch"
+                patch_path.write_text(patch_path.read_text() + "\n# selected compatibility input changed\n")
+                patch_catalog = root / "catalog/patchsets/metal-family1-159-v1.json"
+                patch_data = json.loads(patch_catalog.read_text())
+                import hashlib
+                patch_data["patch_sha256"] = hashlib.sha256(patch_path.read_bytes()).hexdigest()
+                patch_catalog.write_text(json.dumps(patch_data, sort_keys=True))
+                self.assertNotEqual(after_updater, monitor_policy.effective_input_fingerprint(
+                    root, version, CHROMIUM_159, ANGLE_159))
+
+    def test_unlisted_newer_chrome_version_uses_deps_pin_to_select_159_dynamic_patch(self):
+        version = UNLISTED_159
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tracked = self.make_tree(root)
+            with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
+                paths = monitor_policy.effective_input_paths(root, version, CHROMIUM_159, ANGLE_159)
+                resolved = resolve_inputs(root / "catalog", version, CHROMIUM_159, ANGLE_159, "0" * 40)
+            self.assertIn("catalog/chrome/159.0.8154.59.json", paths)
+            self.assertIn("catalog/patchsets/metal-family1-159-v1.json", paths)
+            self.assertIn("catalog/recipes/macos-x64-metal-159-v1.json", paths)
+            self.assertIn("patches/metal-family1-159-v1/runtime.patch", paths)
+            self.assertTrue(resolved["patch_increment_shader_api_version"])
+            self.assertIn("scripts/update-angle-shader-version.py", paths)
+            self.assertNotIn("patches/metal-family1-158-v1/runtime.patch", paths)
+            self.assertNotIn("scripts/prepare-pr-angle-inputs.py", paths)
+
+    def test_unlisted_version_with_158_deps_pin_fingerprints_only_the_selected_158_pair(self):
+        version = UNLISTED_159
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tracked = self.make_tree(root)
+            with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
+                paths = monitor_policy.effective_input_paths(root, version, CHROMIUM_159, ANGLE_158)
+                initial = monitor_policy.effective_input_fingerprint(root, version, CHROMIUM_159, ANGLE_158)
+            self.assertIn("catalog/patchsets/metal-family1-158-v1.json", paths)
+            self.assertIn("catalog/recipes/macos-x64-metal-158-v1.json", paths)
+            self.assertIn("patches/metal-family1-158-v1/runtime.patch", paths)
+            self.assertNotIn("catalog/patchsets/metal-family1-159-v1.json", paths)
+            self.assertNotIn("patches/metal-family1-159-v1/runtime.patch", paths)
+            self.assertNotIn("scripts/update-angle-shader-version.py", paths)
+
+            patch_path = root / "patches/metal-family1-159-v1/runtime.patch"
+            patch_path.write_text(patch_path.read_text() + "\n# unselected 159 patch change\n")
+            catalog_path = root / "catalog/patchsets/metal-family1-159-v1.json"
+            catalog_data = json.loads(catalog_path.read_text())
+            import hashlib
+            catalog_data["patch_sha256"] = hashlib.sha256(patch_path.read_bytes()).hexdigest()
+            catalog_path.write_text(json.dumps(catalog_data, sort_keys=True))
+            with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
+                after_unselected = monitor_policy.effective_input_fingerprint(
+                    root, version, CHROMIUM_159, ANGLE_158)
+            self.assertEqual(initial, after_unselected)
+
+            patch_path = root / "patches/metal-family1-158-v1/runtime.patch"
+            patch_path.write_text(patch_path.read_text() + "\n# selected 158 patch change\n")
+            catalog_path = root / "catalog/patchsets/metal-family1-158-v1.json"
+            catalog_data = json.loads(catalog_path.read_text())
+            catalog_data["patch_sha256"] = hashlib.sha256(patch_path.read_bytes()).hexdigest()
+            catalog_path.write_text(json.dumps(catalog_data, sort_keys=True))
+            with patch.object(monitor_policy, "_tracked_paths", return_value=tracked):
+                after_selected = monitor_policy.effective_input_fingerprint(
+                    root, version, CHROMIUM_159, ANGLE_158)
+            self.assertNotEqual(after_unselected, after_selected)
 
     def test_scheduler_only_history_changes_do_not_trigger_a_retry(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -118,7 +210,7 @@ class EffectiveFingerprintTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-qm", "scheduler-only changes"], check=True)
             self.assertTrue(monitor_policy.effective_inputs_unchanged_since(
-                root, VERSION, prior_revision, previous))
+                root, VERSION, prior_revision, previous, pins))
 
             other_recipe = root / "catalog/recipes/macos-x64-metal-v1.json"
             other_recipe_data = json.loads(other_recipe.read_text())
@@ -127,7 +219,7 @@ class EffectiveFingerprintTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-qm", "unselected recipe changed"], check=True)
             self.assertTrue(monitor_policy.effective_inputs_unchanged_since(
-                root, VERSION, prior_revision, previous))
+                root, VERSION, prior_revision, previous, pins))
 
             recipe_path = root / "catalog/recipes/macos-x64-metal-158-v1.json"
             recipe_data = json.loads(recipe_path.read_text())
@@ -136,7 +228,7 @@ class EffectiveFingerprintTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-qm", "selected recipe changed"], check=True)
             self.assertFalse(monitor_policy.effective_inputs_unchanged_since(
-                root, VERSION, prior_revision, previous))
+                root, VERSION, prior_revision, previous, pins))
 
 
 if __name__ == "__main__":
