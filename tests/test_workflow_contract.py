@@ -127,7 +127,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("needs: synthetic-validation", text)
         self.assertIn("fail-fast: false", text)
         self.assertIn("max-parallel: 2", text)
-        self.assertIn("'156.0.8078.48', '158.0.8127.37', '159.0.8154.59'", text)
+        self.assertIn("'156.0.8078.48', '158.0.8127.37', '159.0.8154.59', '159.0.8154.113'", text)
         self.assertIn("pr-validation-angle-macos-x86_64-chrome-%s-run-%s", text)
         self.assertIn("scripts/prepare-pr-angle-inputs.py", text)
         self.assertIn("scripts/build-and-verify-angle.sh", text)

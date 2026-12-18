@@ -24,7 +24,9 @@ def checked_inputs(catalog: Path, version: str, source: dict, revision: str) -> 
     value = resolve_inputs(catalog, version, source["chromium_revision"],
                            source["angle_revision"], revision)
     if (value["recipe"]["chrome_source"] != version or
-            value["patch_source_revision"] != source["angle_revision"]):
+            value["recipe"].get("angle_revision") != source["angle_revision"] or
+            (value["patch_source_revision"] != source["angle_revision"] and
+             not value["patch_increment_shader_api_version"])):
         raise InputError("PR validation requires a patch and recipe mapped to this exact source")
     return value
 

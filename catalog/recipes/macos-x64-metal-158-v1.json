@@ -2,7 +2,7 @@
   "schema_version": 1,
   "kind": "build_recipe",
   "id": "macos-x64-metal-158-v1",
-  "candidate_default": true,
+  "candidate_default": false,
   "chrome_source": "158.0.8127.37",
   "angle_revision": "1f6526a566c27c7c33aa73a78517450a4a2a1714",
   "patchset": "metal-family1-158-v1",

@@ -16,7 +16,8 @@ class PrBuildInputTests(unittest.TestCase):
     def test_both_versions_resolve_exact_source_and_preserve_selection(self):
         for version, mode in (("156.0.8078.48", "catalog-baseline"),
                               ("158.0.8127.37", "new-revision-candidate"),
-                              ("159.0.8154.59", "new-revision-candidate")):
+                              ("159.0.8154.59", "new-revision-candidate"),
+                              ("159.0.8154.113", "new-revision-candidate")):
             source = json.loads((ROOT / "catalog/chrome" / f"{version}.json").read_text())
             inputs = prepare.checked_inputs(ROOT / "catalog", version, source, "a" * 40)
             self.assertEqual(inputs["selection_mode"], mode)
@@ -44,6 +45,14 @@ class PrBuildInputTests(unittest.TestCase):
                          (expected["159.0.8154.59"][0], expected["159.0.8154.59"][2]))
         self.assertTrue(resolved["159.0.8154.59"][1])
         self.assertTrue(resolved["159.0.8154.59"][3])
+
+        source_113 = json.loads((ROOT / "catalog/chrome/159.0.8154.113.json").read_text())
+        inputs_113 = prepare.checked_inputs(ROOT / "catalog", "159.0.8154.113", source_113, "a" * 40)
+        self.assertEqual(inputs_113["chromium_revision"], "d5259508ce2741a8a95a777bc5322901f84ffbf2")
+        self.assertEqual(inputs_113["angle_revision"], "a7c669049dfa4981aa817c3132148d7e765645e2")
+        self.assertEqual(inputs_113["patchset_id"], "metal-family1-159-v1")
+        self.assertEqual(inputs_113["recipe_id"], "macos-x64-metal-159-113-v1")
+        self.assertTrue(inputs_113["patch_increment_shader_api_version"])
 
     def test_source_drift_is_rejected_before_build(self):
         version = "158.0.8127.37"
