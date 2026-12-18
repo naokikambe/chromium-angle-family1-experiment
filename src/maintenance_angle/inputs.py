@@ -69,7 +69,10 @@ def _validate_pair(patch: dict[str, Any], recipe: dict[str, Any], *,
     recipe_id = recipe.get("id")
     if recipe.get("kind") != "build_recipe" or not isinstance(recipe_id, str) or not recipe_id:
         raise InputError("selected recipe is malformed")
-    if recipe.get("patchset") != patch_id or recipe.get("angle_revision") != patch.get("angle_revision"):
+    dynamic_shader_api_version = patch.get("increment_shader_api_version", False)
+    if (recipe.get("patchset") != patch_id or
+            (recipe.get("angle_revision") != patch.get("angle_revision") and
+             not dynamic_shader_api_version)):
         raise InputError("selected recipe and patchset do not form a consistent catalog pair")
     increment_shader_api_version = patch.get("increment_shader_api_version", False)
     if type(increment_shader_api_version) is not bool:

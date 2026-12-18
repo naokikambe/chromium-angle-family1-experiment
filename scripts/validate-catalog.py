@@ -167,7 +167,9 @@ def validate_catalog(root: Path) -> None:
         require(item.get("angle_revision") in angle_by_revision, "recipe references unsupported ANGLE revision")
         source = chrome_by_version[item["chrome_source"]]
         patch = patch_by_id[item["patchset"]]
-        require(source["angle_revision"] == item["angle_revision"] == patch["angle_revision"],
+        require(source["angle_revision"] == item["angle_revision"] and
+                (item["angle_revision"] == patch["angle_revision"] or
+                 patch.get("increment_shader_api_version") is True),
                 "recipe source/patch ANGLE mappings disagree")
         require(item.get("depot_tools_revision") and bool(HEX40.fullmatch(item["depot_tools_revision"])),
                 "malformed depot_tools revision")
@@ -199,7 +201,8 @@ def validate_catalog(root: Path) -> None:
         recipe = recipe_by_id.get(binding["recipe_id"])
         require(patch is not None, f"Chrome {item['chrome_version']} candidate patchset is missing")
         require(recipe is not None, f"Chrome {item['chrome_version']} candidate recipe is missing")
-        require(patch.get("angle_revision") == item["angle_revision"] and
+        require((patch.get("angle_revision") == item["angle_revision"] or
+                 patch.get("increment_shader_api_version") is True) and
                 recipe.get("chrome_source") == item["chrome_version"] and
                 recipe.get("angle_revision") == item["angle_revision"] and
                 recipe.get("patchset") == patch["id"],
@@ -229,8 +232,10 @@ def validate_catalog(root: Path) -> None:
     require(used_chrome == set(chrome_by_version), "catalog contains unused Chrome sources")
     require(used_patches == set(patch_by_id), "catalog contains unused patchsets")
     require(used_angles == set(angle_by_revision), "catalog contains unused ANGLE sources")
-    require({item["angle_revision"] for item in patches} == set(angle_by_revision),
-            "catalog contains ANGLE sources without patch mappings")
+    mapped_angle_revisions = ({item["angle_revision"] for item in patches} |
+                              {item["angle_revision"] for item in recipes})
+    require(mapped_angle_revisions == set(angle_by_revision),
+            "catalog contains ANGLE sources without patch or recipe mappings")
 
 
 def main() -> int:

@@ -31,6 +31,8 @@ SOURCE_158 = {"chromium_revision": "b8c2be851f62f6a394ec57955d7f31335d7cb6d4",
               "angle_revision": "1f6526a566c27c7c33aa73a78517450a4a2a1714"}
 SOURCE_159 = {"chromium_revision": "feb46ee808abee961e9321277b70b55697d3f8ad",
               "angle_revision": "2ec7b6db14f29fe82a4e69f8037811717b9cd92f"}
+SOURCE_159_113 = {"chromium_revision": "d5259508ce2741a8a95a777bc5322901f84ffbf2",
+                  "angle_revision": "a7c669049dfa4981aa817c3132148d7e765645e2"}
 
 
 class FakeClient:
@@ -76,6 +78,8 @@ class MonitorStateTests(unittest.TestCase):
 
     @staticmethod
     def _source_for_version(version, checkout):
+        if version == "159.0.8154.113":
+            return {"chrome_version": version, **SOURCE_159_113}
         pins = SOURCE_158 if version == "158.0.8127.37" else SOURCE_159
         return {"chrome_version": version, **pins}
 
@@ -252,6 +256,30 @@ class MonitorStateTests(unittest.TestCase):
         self.assertEqual(retried["status"], "BUILD_CANDIDATE")
         self.assertEqual(retried["chrome_version"], version)
         self.assertEqual(retried["effective_fingerprint"], current)
+
+    def test_saved_formal_159_113_failure_retries_with_159_defaults(self):
+        saved = json.loads((ROOT / "tests/fixtures/159.0.8154.113-stable-failed-state.json").read_text())
+        version = "159.0.8154.113"
+        prior = saved["candidate_outcomes"][version]
+        self.assertEqual(prior["run_id"], "50170371992")
+        self.assertEqual(prior["failure_stage"], "patch-and-function-checks")
+        self.assertEqual(prior["patchset_id"], "metal-family1-158-v1")
+        releases = self._release_fixture((version, 1.0))
+        current = monitor_policy.effective_input_fingerprint(
+            ROOT, version, SOURCE_159_113["chromium_revision"], SOURCE_159_113["angle_revision"])
+        self.assertNotEqual(current, prior["effective_fingerprint"])
+
+        FakeClient.state = copy.deepcopy(saved)
+        args = self.args(run_id="retry-official-159-113-failure", fixture=releases)
+        monitor.begin(args)
+        candidate = json.loads(args.output.read_text())
+        resolved = json.loads(args.build_inputs_output.read_text())
+        self.assertEqual(candidate["status"], "BUILD_CANDIDATE")
+        self.assertEqual(candidate["chrome_version"], version)
+        self.assertEqual(candidate["effective_fingerprint"], current)
+        self.assertEqual(resolved["patchset_id"], "metal-family1-159-v1")
+        self.assertEqual(resolved["recipe_id"], "macos-x64-metal-159-113-v1")
+        self.assertTrue(resolved["patch_increment_shader_api_version"])
 
     def test_unlisted_158_fallback_failure_retries_only_after_selected_input_changes(self):
         version = "159.0.8154.60"
